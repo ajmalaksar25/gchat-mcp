@@ -303,6 +303,14 @@ into the server so every MCP client gets it. Read-only on Chat.
   each poll and rescans only the spaces active since the last look; sends progress; returns as soon as something
   new needs me (all classified by the server: a new `reply_needed`; otherwise any unclassified new item), else an
   empty result at the timeout.
+- `messages_wait(conversations, timeout_seconds ≤ 900, poll_seconds ≥ 20, since, exclude, include_mine)`: the same
+  long-poll for messages instead of items waiting on me. `conversations` is `["all"]` (every conversation I am in;
+  muted ones skipped; `exclude` takes ids, links or names to leave out) or a list of ids, links and names. It
+  returns every new message from others, oldest first (`messages`, each as in a `message` line below, plus
+  `notes`), as soon as there is one, else an empty result at the timeout. No triage. It keeps the same per-user
+  cursor as `gchat-mcp watch`, so nothing is returned twice and a later call resumes exactly where the last
+  stopped; do not run it and a watcher on the same conversations at once unless each should see only part.
+  `inbox_wait` itself is unchanged.
 - **Scope.** Every conversation I am in: DMs, group chats, and named spaces where I am @-mentioned or someone
   answers a thread I posted in. `inbox_triage` and `needs_reply` check the 60 most recently active spaces (a note
   says when more were skipped). The watch loops (`inbox_wait`, `gchat-mcp watch`) have no space cap: the first
@@ -345,6 +353,8 @@ wake an agent on each line. It watches two things, alone or together in one proc
 ```
 uvx google-chat-mcp watch [--only reply_needed,unclassified] [--poll 30] [--since ISO] [--min-age 0]
 uvx google-chat-mcp watch --chat spaces/AAAA --chat https://chat.google.com/room/BBBB [--inbox] [--include-mine]
+uvx google-chat-mcp watch --chat "Priya Nair" --chat Design                # names work too
+uvx google-chat-mcp watch --chat all [--exclude "Random"] [--exclude spaces/CCCC] [--include-mine] [--inbox]
 
 {"event": "inbox", "category": "reply_needed", "classified_by": "snap", "sender": "…", "conversation": "…",
  "conversation_id": "spaces/…", "message_id": "spaces/…/messages/…", "link": "https://chat.google.com/…",
@@ -352,13 +362,25 @@ uvx google-chat-mcp watch --chat spaces/AAAA --chat https://chat.google.com/room
 {"event": "message", "conversation": "…", "conversation_id": "spaces/…", "sender": "…", "message_id": "…",
  "thread_id": "…", "reply": false, "link": "…", "text": "first 400 chars", "sent_at_local": "27 Nov 11:02 AM"}
 ```
-- `--chat` takes `spaces/X`, the bare id, or a Google Chat link (`chat.google.com/dm/…`, `/room/…`, Gmail's
-  `#chat/space/…`). `find_conversations` gives the id from a name.
+- `--chat` takes `all`, `spaces/X`, the bare id, a Google Chat link (`chat.google.com/dm/…`, `/room/…`, Gmail's
+  `#chat/space/…`), or a name: a person (DMs and group chats are matched on the other members' names) or a space,
+  looked up as `find_conversations` does (case-insensitive substring; an exact name wins over a longer one). A
+  name that matches several conversations, or none, prints the candidates on stderr and as one `stopped` line and
+  exits with code 1; nothing is watched, not even the other `--chat` values. `--exclude` takes the same forms and
+  needs `--chat all`.
+- **`--chat all`** reads the space list each poll and rescans only the spaces whose last activity moved, as the
+  inbox loop does, with no space cap (first look: every space active since the start). The start is now, or
+  `--since`. Mute (`inbox_settings`) skips a conversation; quiet hours hold messages from conversations that are
+  not marked important and print them after; a conversation that cannot be read is reported once with a `note`,
+  retried every poll, and what it received meanwhile is printed when it works again. A conversation that is new
+  to you (someone starts a DM) is picked up on its first message. Edits and reactions do not mark a space active.
+  `--include-mine` also prints my own messages, as with named chats. Lines have the `message` shape below, oldest first.
 - **Restarts lose nothing.** Each followed conversation keeps a cursor (the time of the last message reported) in
   the per-user watch state, so a watcher started again, for example a background monitor that expired and was
   re-armed, prints what arrived in between and nothing twice, even with two watchers on the same conversation.
   On the first run the cursor starts now (or at `--since`); a cursor more than 6 hours old restarts at now with a
-  `note` line instead of replaying the backlog. The inbox side shares its cursor with `inbox_triage(only_new=true)`
+  `note` line instead of replaying the backlog. For `--chat all` there is one scan time plus a cursor per
+  conversation that had messages, so a restart prints what arrived anywhere in between, nothing twice. The inbox side shares its cursor with `inbox_triage(only_new=true)`
   and `inbox_wait`; quiet hours, mute and important apply to it.
 - `--only` (inbox): kinds to print, from `reply_needed`, `worth_a_look`, `no_reply_needed`, `unclassified`
   (default `reply_needed,unclassified`). Items of other kinds that the server classified are recorded quietly.

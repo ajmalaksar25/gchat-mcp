@@ -38,6 +38,7 @@ SPACE_PREFS = ("mute", "important")
 
 def empty() -> dict:
     return {"version": VERSION, "reported": {}, "follow": {}, "follow_checked": {},
+            "follow_all": "", "follow_hold": {},
             "settings": {"quiet_hours": "", "tz": DEFAULT_TZ, "spaces": {}, "footer": ""}}
 
 
@@ -133,6 +134,11 @@ def _normalise(d) -> dict:
     chk = d.get("follow_checked")  # followed conversation -> when it was last read successfully
     if isinstance(chk, dict):
         out["follow_checked"] = {str(k): v for k, v in chk.items() if _stamp_ok(v)}
+    if _stamp_ok(d.get("follow_all")):  # `--chat all`: everything before this was scanned
+        out["follow_all"] = d["follow_all"]
+    hold = d.get("follow_hold")  # `--chat all`: conversation -> where its unread stretch starts (failed or held)
+    if isinstance(hold, dict):
+        out["follow_hold"] = {str(k): v for k, v in hold.items() if _stamp_ok(v)}
     st = d.get("settings")
     if isinstance(st, dict):
         if isinstance(st.get("tz"), str):
