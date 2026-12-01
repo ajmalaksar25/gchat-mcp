@@ -1,7 +1,7 @@
 """`gchat-mcp watch`: a long-running process that prints one JSON line per new item.
 
 Two sources, in one process: the inbox (the inbox_wait loop: items waiting on me, triaged) and followed
-conversations (`--chat`, every new message from someone else). Meant to run under a background monitor that wakes
+conversations (`--chat`, every new message from someone else; `--chat all` follows every conversation I am in). Meant to run under a background monitor that wakes
 an agent on each line. Both keep their cursors in the per-user watch state shared with the MCP tools, so a watcher
 that is restarted resumes where the last one stopped. Read-only on Chat; never sends anything.
 """
@@ -44,12 +44,12 @@ async def _in_thread(fn, abandon: bool = False):
 
 async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, polls: int | None = None,
               out=sys.stdout, chats: list[str] | None = None, inbox: bool = True,
-              include_mine: bool = False) -> int:
+              include_mine: bool = False, exclude: list[str] | None = None) -> int:
     """Poll forever (or `polls` times). Inbox: print the new items whose kind is in `only`; items of other kinds
     that the server classified are recorded quietly, unclassified ones are left for an MCP client. Chats: print
     every new message in them. Returns an exit code."""
     w, fails, n, down_since = server.Watch(), 0, 0, None
-    f = follow.Follow(chats, since, include_mine) if chats else None
+    f = follow.Follow(chats, since, include_mine, exclude) if chats else None
 
     def keep(items):
         return [i for i in items if (i.category or "unclassified") in only]
@@ -64,7 +64,7 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
                         fetched, events = await _in_thread(f.fetch, abandon=True)
                     for e in events + await _in_thread(lambda: f.commit(fetched)):
                         emit(e, out)
-                except auth.AuthError:
+                except (auth.AuthError, follow.NoMatch):
                     raise
                 except Exception as e:
                     errors.append(e)
@@ -81,6 +81,10 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
             print(f"gchat-mcp watch: {e}", file=sys.stderr, flush=True)
             emit({"event": "stopped", "error": str(e)[:300]}, out)
             return 2
+        except follow.NoMatch as e:  # a name that matches none or several conversations: watch nothing
+            print(f"gchat-mcp watch: {e}", file=sys.stderr, flush=True)
+            emit({"event": "stopped", "error": str(e)[:600]}, out)
+            return 1
         if errors:  # Chat or network error, or a read past the deadline: back off and keep watching
             e = errors[0]
             fails += 1
@@ -110,8 +114,11 @@ def main(argv: list[str]) -> int:
                     "--chat: every new message from others in those conversations (add --inbox for both). "
                     "Restarting resumes where the last watcher stopped. Read-only. Stops cleanly on SIGTERM or Ctrl-C.",
         epilog="Lines carry \"event\": inbox | message | note | degraded | recovered | stopped.")
-    p.add_argument("--chat", action="append", default=[], metavar="ID",
-                   help="conversation to follow: spaces/X, X, or a Google Chat link; repeat or comma-separate")
+    p.add_argument("--chat", action="append", default=[], metavar="CONVERSATION",
+                   help="conversation to follow: `all` (every conversation I am in), spaces/X, X, a Google Chat link, "
+                        "or a person's or space's name; repeat or comma-separate")
+    p.add_argument("--exclude", action="append", default=[], metavar="CONVERSATION",
+                   help="with --chat all, skip this conversation (id, link or name); repeat or comma-separate")
     p.add_argument("--inbox", action="store_true", help="with --chat, also watch the inbox")
     p.add_argument("--include-mine", action="store_true", help="with --chat, also print my own messages")
     p.add_argument("--only", default="reply_needed,unclassified",
@@ -125,9 +132,13 @@ def main(argv: list[str]) -> int:
     if not only or only - set(KINDS):
         p.error(f"--only takes {', '.join(KINDS)}")
     chats = [c.strip() for v in a.chat for c in v.split(",") if c.strip()]
+    exclude = [c.strip() for v in a.exclude for c in v.split(",") if c.strip()]
+    if exclude and not any(c.lower() == "all" for c in chats):
+        p.error("--exclude goes with --chat all")
     try:
-        for c in chats:
-            follow.conversation(c)
+        for c in chats + exclude:
+            if c.lower() != "all" and c.startswith("spaces/"):
+                follow.conversation(c)
     except ValueError as e:
         p.error(str(e))
     code = 0
@@ -142,7 +153,7 @@ def main(argv: list[str]) -> int:
                         return
             tg.start_soon(stop)
             code = await run(only, max(server.POLL_MIN, a.poll), a.since, a.min_age, chats=chats,
-                             inbox=a.inbox or not chats, include_mine=a.include_mine)
+                             inbox=a.inbox or not chats, include_mine=a.include_mine, exclude=exclude)
             tg.cancel_scope.cancel()
 
     anyio.run(go)

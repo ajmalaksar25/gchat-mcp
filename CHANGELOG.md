@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 ### Added
+- `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
+  `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.
+- `--chat` (and `--exclude`) accept a person's or space's name, resolved like `find_conversations`; an ambiguous or
+  unknown name stops the watcher with the candidates listed.
+- `messages_wait` tool: long-poll for new messages in `["all"]` or a list of ids, links and names (`exclude`,
+  `include_mine`). `inbox_wait` is unchanged.
 - `send_message(quote_message_id=...)`: reply to one specific message by quoting it; a quoted thread reply goes
   into the same thread. The read-back confirms the quote.
 - A bare `@Full Name` that is exactly a member's name becomes a real mention; any other bare `@Word` is refused
