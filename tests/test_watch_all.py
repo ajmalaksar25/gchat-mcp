@@ -7,15 +7,16 @@ from datetime import datetime, timezone
 import anyio
 import pytest
 
-from gchat_mcp import chat, follow, state, watch
+from gchat_mcp import chat, follow, state, triage, watch
 from tests.test_follow import START, clock  # noqa: F401 (clock is an autouse fixture)
+from tests.test_snap import replay, snap_on  # noqa: F401 (fixtures)
 from tests.test_triage import call, dm, put, srv  # noqa: F401 (srv is a fixture)
 from tests.transport import ME
 
 
-def run(chats, since=START, exclude=None, include_mine=False, polls=1, expect=0):
+def run(chats, since=START, exclude=None, include_mine=False, polls=1, expect=0, only=("reply_needed", "unclassified")):
     out = io.StringIO()
-    code = anyio.run(lambda: watch.run({"reply_needed"}, 0, since, 0, polls=polls, out=out, chats=chats,
+    code = anyio.run(lambda: watch.run(set(only), 0, since, 0, polls=polls, out=out, chats=chats,
                                        inbox=False, include_mine=include_mine, exclude=exclude))
     assert code == expect
     return [json.loads(x) for x in out.getvalue().splitlines()]
@@ -204,3 +205,21 @@ def test_messages_wait_needs_conversations(srv):
 def test_inbox_wait_is_unchanged(srv):
     res = call("inbox_wait", {"timeout_seconds": 0, "since": "2026-11-20T00:00:00Z"})
     assert "items" in res and "messages" not in res
+
+
+# --- triage scope follows the watch scope
+def test_all_sends_every_followed_message_to_snap_and_prints_what_needs_me(srv, replay):
+    hits, _ = replay  # recorded answer: i0 reply_needed, i1 no_reply_needed
+    lines = run(["all"], only=("reply_needed",))
+    assert [(x["message_id"][-2:], x["category"], x["classified_by"]) for x in lines] == [("a2", "reply_needed", "snap")]
+    sent = hits[0][1]["state"]["items"]
+    assert [r["picked_because"] for r in sent.values()] == [triage.TRIGGERS["f"]] * 2
+    assert run(["all"], since="") == []  # the no_reply_needed one was not printed, and is not printed later
+
+
+def test_followed_message_snap_is_unsure_about_still_reaches_me(srv, replay):
+    _, answer = replay
+    answer["answers"]["i0"]["confidence"] = 0.5
+    lines = run(["all"])
+    assert [(x["message_id"][-2:], x["category"]) for x in lines if x["event"] == "message"] == [("a2", "unclassified")]
+    assert any("below confidence" in x["text"] for x in lines if x["event"] == "note")
