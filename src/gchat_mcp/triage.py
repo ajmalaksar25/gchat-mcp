@@ -17,13 +17,14 @@ Category = Literal["reply_needed", "worth_a_look", "no_reply_needed"]
 CATEGORIES = ("reply_needed", "worth_a_look", "no_reply_needed")
 TRIGGERS = {"a": "their message is the last one in this chat",
             "b": "you were @-mentioned after your last message in this thread",
-            "c": "they answered a thread you posted in"}
+            "c": "they answered a thread you posted in",
+            "f": "a new message in a conversation you follow"}
 MSG_CAP, CTX_CAP = 600, 300
 BATCH = 20
 REASON_CAP, DRAFT_CAP = 200, 800
 
-CLASSIFY_RULES = """You triage Google Chat messages for {me}. Each item is a conversation where the other side
-spoke last (or mentioned {me}). Decide, for each item, one category:
+CLASSIFY_RULES = """You triage Google Chat messages for {me}. Each item is a new message in one of {me}'s
+conversations; `picked_because` says why it was picked. Decide, for each item, one category:
 - reply_needed: they asked {me} a question, asked for a decision, action, confirmation, file or time, invited
   {me} to something, or the conversation is clearly waiting on {me}.
 - worth_a_look: no reply is expected, but there is something {me} should open or know: a link, file, preview,

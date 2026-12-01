@@ -4,6 +4,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Changed
+- Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
+  classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default
+  `reply_needed,unclassified`). The triage scope follows the watch scope instead of only messages addressed to me.
+  Message lines gain `category` and `classified_by`.
+
 ### Added
 - `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
   `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.

@@ -1,5 +1,8 @@
 """Follow chosen conversations: every new message in them, from someone other than me, as one JSON line each.
 
+Each new message goes through the same classifier as the inbox (`classify`), so the triage scope is the
+followed conversations, not only the messages addressed to me; callers keep the kinds they ask for.
+
 `gchat-mcp watch --chat X --chat Y` uses this. Each followed conversation keeps a cursor (the create time of the
 last message reported) in the per-user watch state, so a watcher that is stopped and started again (a background
 monitor that expires and is re-armed) resumes where the last one stopped: nothing in the gap is lost and nothing
@@ -13,10 +16,11 @@ was held back by quiet hours, is pinned in `follow_hold` so nothing in it is ski
 import re
 from datetime import datetime, timedelta, timezone
 
-from . import chat, fmt, state, targets, triage
+from . import chat, fmt, snap, state, targets, triage
 
 FETCH_CAP = 200  # newest messages read per conversation per poll
 TEXT_CAP = 400
+CONTEXT = 3  # earlier messages of the same read given to the classifier
 CATCH_UP = timedelta(hours=6)  # a cursor older than this restarts at "now" instead of replaying the backlog
 URL_RE = re.compile(r"chat\.google\.com/(?:u/\d+/)?(?:dm|room|space|app/chat)/([A-Za-z0-9_-]+)"
                     r"|mail\.google\.com/chat/.*#chat/(?:dm|space)/([A-Za-z0-9_-]+)")
@@ -73,10 +77,10 @@ def resolve(refs: list[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def line(space: dict, label: str, m: dict) -> dict:
+def line(space: dict, label: str, m: dict, mine: bool = False) -> dict:
     thread = m.get("thread", {}).get("name", "")
     return {"event": "message", "conversation": label, "conversation_id": space["name"],
-            "sender": chat.who(m.get("sender", {})), "message_id": m["name"],
+            "sender": chat.who(m.get("sender", {})), "mine": mine, "message_id": m["name"],
             "thread_id": thread.split("/")[-1] if thread else "", "reply": bool(m.get("threadReply")),
             "link": space.get("spaceUri", ""),
             "text": " ".join(triage._text(m, chat.who, TEXT_CAP).split()),
@@ -103,6 +107,7 @@ class Follow:
         self._seen: dict[str, str] = {}
         self._holds: dict[str, str] = {}
         self._rec: dict[str, dict] = {}
+        self._ctx: dict[str, list[dict]] = {}
 
     def resolve(self) -> None:
         """Turn names into ids (a lookup; ValueError when a name is ambiguous or unknown). Idempotent."""
@@ -253,7 +258,32 @@ class Follow:
         if self.all:
             self.seen = {n: t for n, t in self._seen.items() if n not in self._holds}
         out.sort(key=lambda sm: fmt.parse_ts(sm[1]["createTime"]))
-        return [line(*self._space(s), m) for s, m in out]  # labels were read in fetch: no API call can fail here
+        self._ctx = {m["name"]: [x for x in fetched[s] if fmt.parse_ts(x["createTime"]) < fmt.parse_ts(m["createTime"])]
+                     [-CONTEXT:] + [m] for s, m in out}
+        return [line(*self._space(s), m, targets.sender_is_me(m, me)) for s, m in out]  # labels were read in fetch
+
+    def classify(self, events: list[dict], only: set[str]) -> list[dict]:
+        """Classify the new messages from others in `events` like inbox items (SubQ Snap when a key is set, else
+        unclassified) and keep those whose kind is in `only`. My own messages (`--include-mine`) and other events
+        pass unclassified. Runs after `commit`, outside the state lock."""
+        from . import server
+        msgs = [e for e in events if e["event"] == "message" and not e["mine"]]
+        if not msgs:
+            return events
+        me = chat.me_id()
+        items = [triage.item(*self._space(e["conversation_id"]), "f", self._ctx[e["message_id"]], chat.who, me,
+                             True, False) for e in msgs]
+        notes = snap.classify(items, server._me_name(me))
+        by = {i.id: i for i in items}
+        out = []
+        for e in events:
+            if e["event"] != "message" or e["mine"]:
+                out.append(e)
+                continue
+            i = by[e["message_id"]]
+            if (i.category or "unclassified") in only:
+                out.append({**e, "category": i.category or "unclassified", "classified_by": i.classified_by})
+        return out + [{"event": "note", "text": n} for n in notes]
 
     def step(self, at: datetime | None = None) -> list[dict]:
         fetched, notes = self.fetch(at)

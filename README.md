@@ -306,8 +306,9 @@ into the server so every MCP client gets it. Read-only on Chat.
 - `messages_wait(conversations, timeout_seconds ≤ 900, poll_seconds ≥ 20, since, exclude, include_mine)`: the same
   long-poll for messages instead of items waiting on me. `conversations` is `["all"]` (every conversation I am in;
   muted ones skipped; `exclude` takes ids, links or names to leave out) or a list of ids, links and names. It
-  returns every new message from others, oldest first (`messages`, each as in a `message` line below, plus
-  `notes`), as soon as there is one, else an empty result at the timeout. No triage. It keeps the same per-user
+  classifies every new message from others like an inbox item and returns those whose kind is in `only` (default
+  `reply_needed`, `unclassified`; all four kinds for every message), oldest first (`messages`, each as in a
+  `message` line below, plus `notes`), as soon as there is one, else an empty result at the timeout. It keeps the same per-user
   cursor as `gchat-mcp watch`, so nothing is returned twice and a later call resumes exactly where the last
   stopped; do not run it and a watcher on the same conversations at once unless each should see only part.
   `inbox_wait` itself is unchanged.
@@ -347,7 +348,9 @@ A long-running watcher that prints one JSON line to stdout (flushed) per new ite
 wake an agent on each line. It watches two things, alone or together in one process:
 
 - **The inbox** (default): the `inbox_wait` loop, items waiting on me, with triage already done.
-- **Chosen conversations** (`--chat`): every new message from someone else in those conversations, in order.
+- **Chosen conversations** (`--chat`): every new message from someone else in those conversations, in order,
+  classified like an inbox item. The classifier's scope is what the watcher follows: with `--chat all`, a group
+  message that does not mention me is judged too.
   Repeat `--chat` (or comma-separate) to follow several in one watcher; add `--inbox` to watch the inbox too.
 
 ```
@@ -382,8 +385,9 @@ uvx google-chat-mcp watch --chat all [--exclude "Random"] [--exclude spaces/CCCC
   `note` line instead of replaying the backlog. For `--chat all` there is one scan time plus a cursor per
   conversation that had messages, so a restart prints what arrived anywhere in between, nothing twice. The inbox side shares its cursor with `inbox_triage(only_new=true)`
   and `inbox_wait`; quiet hours, mute and important apply to it.
-- `--only` (inbox): kinds to print, from `reply_needed`, `worth_a_look`, `no_reply_needed`, `unclassified`
+- `--only` (inbox and chats): kinds to print, from `reply_needed`, `worth_a_look`, `no_reply_needed`, `unclassified`
   (default `reply_needed,unclassified`). Items of other kinds that the server classified are recorded quietly.
+  Without a SubQ key every chat message is `unclassified`, so the default still prints all of them.
 - **Errors:** a Chat or network error writes a line on stderr and retries in 5, 10, 15 … seconds (at most 30). A
   conversation read that takes over 2 minutes is abandoned and retried. After 3 failed polls in a row one
   `{"event": "degraded"}` line goes to stdout, and one `{"event": "recovered"}` when it works again, so a monitor

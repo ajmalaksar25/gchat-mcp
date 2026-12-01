@@ -1,7 +1,8 @@
 """`gchat-mcp watch`: a long-running process that prints one JSON line per new item.
 
-Two sources, in one process: the inbox (the inbox_wait loop: items waiting on me, triaged) and followed
-conversations (`--chat`, every new message from someone else; `--chat all` follows every conversation I am in). Meant to run under a background monitor that wakes
+Two sources, in one process: the inbox (the inbox_wait loop: items waiting on me) and followed conversations
+(`--chat`, every new message from someone else; `--chat all` follows every conversation I am in). Both go through
+the same classifier and the same `--only` filter. Meant to run under a background monitor that wakes
 an agent on each line. Both keep their cursors in the per-user watch state shared with the MCP tools, so a watcher
 that is restarted resumes where the last one stopped. Read-only on Chat; never sends anything.
 """
@@ -45,9 +46,8 @@ async def _in_thread(fn, abandon: bool = False):
 async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, polls: int | None = None,
               out=sys.stdout, chats: list[str] | None = None, inbox: bool = True,
               include_mine: bool = False, exclude: list[str] | None = None) -> int:
-    """Poll forever (or `polls` times). Inbox: print the new items whose kind is in `only`; items of other kinds
-    that the server classified are recorded quietly, unclassified ones are left for an MCP client. Chats: print
-    every new message in them. Returns an exit code."""
+    """Poll forever (or `polls` times) and print the new items whose kind is in `only`, from the inbox and from the
+    followed chats (each new message in them is classified). Returns an exit code."""
     w, fails, n, down_since = server.Watch(), 0, 0, None
     f = follow.Follow(chats, since, include_mine, exclude) if chats else None
 
@@ -62,7 +62,7 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
                 try:  # the read may be abandoned at the deadline; cursors move only in the commit after it
                     with anyio.fail_after(POLL_DEADLINE):
                         fetched, events = await _in_thread(f.fetch, abandon=True)
-                    for e in events + await _in_thread(lambda: f.commit(fetched)):
+                    for e in events + await _in_thread(lambda: f.classify(f.commit(fetched), only)):
                         emit(e, out)
                 except (auth.AuthError, follow.NoMatch):
                     raise
@@ -110,8 +110,9 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(
         prog="gchat-mcp watch",
-        description="Print one JSON line per new Chat item. Without --chat: items waiting on me (inbox triage). With "
-                    "--chat: every new message from others in those conversations (add --inbox for both). "
+        description="Print one JSON line per new Chat item of the kinds in --only. Without --chat: items waiting on me "
+                    "(the inbox). With --chat: every new message from others in those conversations, classified the "
+                    "same way (add --inbox for both). "
                     "Restarting resumes where the last watcher stopped. Read-only. Stops cleanly on SIGTERM or Ctrl-C.",
         epilog="Lines carry \"event\": inbox | message | note | degraded | recovered | stopped.")
     p.add_argument("--chat", action="append", default=[], metavar="CONVERSATION",
@@ -122,7 +123,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--inbox", action="store_true", help="with --chat, also watch the inbox")
     p.add_argument("--include-mine", action="store_true", help="with --chat, also print my own messages")
     p.add_argument("--only", default="reply_needed,unclassified",
-                   help=f"inbox kinds to print, from {', '.join(KINDS)} (default: %(default)s)")
+                   help=f"kinds to print, inbox and chats, from {', '.join(KINDS)} (default: %(default)s)")
     p.add_argument("--poll", type=int, default=30, help=f"seconds between polls, min {server.POLL_MIN} (default: 30)")
     p.add_argument("--since", default="",
                    help="ISO-8601 start of the first scan (inbox default: 3 days ago; chats default: now)")

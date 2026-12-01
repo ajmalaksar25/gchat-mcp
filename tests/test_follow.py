@@ -43,8 +43,8 @@ def test_follows_several_chats_in_one_watcher_and_skips_my_messages(srv):
     assert [(x["event"], x["message_id"]) for x in lines] == [
         ("message", "spaces/DM1/messages/a2"), ("message", "spaces/DM2/messages/b2")]
     assert lines[0]["text"] == "Can you join the client call tomorrow at 5 PM?"
-    assert set(lines[0]) == {"event", "conversation", "conversation_id", "sender", "message_id", "thread_id", "reply",
-                             "link", "text", "sent_at_local"}
+    assert set(lines[0]) == {"event", "conversation", "conversation_id", "sender", "mine", "message_id", "thread_id", "reply",
+                             "link", "text", "sent_at_local", "category", "classified_by"}
 
 
 def test_restart_resumes_from_the_cursor_without_gap_or_repeat(srv):

@@ -1368,12 +1368,15 @@ class ChatMessage(BaseModel):
     conversation: str
     conversation_id: str
     sender: str
+    mine: bool = False
     message_id: str
     thread_id: str = ""
     reply: bool = False
     link: str = ""
     text: str
     sent_at_local: str
+    category: str = "unclassified"
+    classified_by: str = "client"
 
 
 class Messages(BaseModel):
@@ -1383,10 +1386,13 @@ class Messages(BaseModel):
 
 @mcp.tool()
 async def messages_wait(ctx: Context, conversations: list[str], timeout_seconds: int = 300, poll_seconds: int = 60,
-                        since: str = "", exclude: list[str] | None = None, include_mine: bool = False) -> Messages:
+                        since: str = "", exclude: list[str] | None = None, include_mine: bool = False,
+                        only: list[str] | None = None) -> Messages:
     """Long-poll: wait up to timeout_seconds (max 900) for NEW messages in the conversations I name, and return
-    them oldest first. Unlike inbox_wait this returns every new message from someone else, not only items waiting
-    on me, and it does no triage.
+    them oldest first. Unlike inbox_wait the scope is every new message from someone else in those conversations,
+    not only items waiting on me. Each one is classified like an inbox item (SubQ Snap when the server has a key,
+    else unclassified); only: the kinds to return, from reply_needed, worth_a_look, no_reply_needed, unclassified
+    (default reply_needed and unclassified; all four for every message).
 
     conversations: `["all"]` for every conversation I am in (DMs, group chats, spaces; muted ones skipped), or a
     list of ids (`spaces/X`), Google Chat links, or names of people or spaces (a name that matches several
@@ -1400,6 +1406,9 @@ async def messages_wait(ctx: Context, conversations: list[str], timeout_seconds:
     """
     if not [c for c in conversations if c.strip()]:
         raise ValueError('conversations: pass ["all"] or a list of conversation ids, links or names.')
+    kinds = set(only or ("reply_needed", "unclassified"))
+    if kinds - {*triage.CATEGORIES, "unclassified"}:
+        raise ValueError("only: pick from reply_needed, worth_a_look, no_reply_needed, unclassified.")
     f = follow.Follow(conversations, since, include_mine, exclude)
     total = max(0, min(timeout_seconds, WAIT_CAP))
     wait = max(POLL_MIN, poll_seconds)
@@ -1407,7 +1416,7 @@ async def messages_wait(ctx: Context, conversations: list[str], timeout_seconds:
     while True:
         polls += 1
         fetched, found = await _blocking(f.fetch)
-        events = found + await _blocking(f.commit, fetched)
+        events = found + await _blocking(lambda: f.classify(f.commit(fetched), kinds))
         notes += [e["text"] for e in events if e["event"] == "note"]
         msgs = [ChatMessage(**{k: v for k, v in e.items() if k != "event"}) for e in events if e["event"] == "message"]
         if msgs:
