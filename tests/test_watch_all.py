@@ -223,3 +223,12 @@ def test_followed_message_snap_is_unsure_about_still_reaches_me(srv, replay):
     lines = run(["all"])
     assert [(x["message_id"][-2:], x["category"]) for x in lines if x["event"] == "message"] == [("a2", "unclassified")]
     assert any("below confidence" in x["text"] for x in lines if x["event"] == "note")
+
+
+def test_my_own_messages_pass_unclassified_and_never_reach_snap(srv, replay):
+    hits, _ = replay
+    put(srv, "DM1", "a9", "2026-11-23T12:50:00Z", ME, "claude, send him the deck")
+    lines = run(["all"], include_mine=True, only=("reply_needed",))
+    mine = [x for x in lines if x["event"] == "message" and x["mine"]]
+    assert [(x["message_id"][-2:], x.get("category")) for x in mine] == [("a9", None)]
+    assert len(hits[0][1]["state"]["items"]) == 2  # only the two messages from others went to Snap

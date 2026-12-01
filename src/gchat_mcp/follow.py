@@ -77,10 +77,10 @@ def resolve(refs: list[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def line(space: dict, label: str, m: dict) -> dict:
+def line(space: dict, label: str, m: dict, mine: bool = False) -> dict:
     thread = m.get("thread", {}).get("name", "")
     return {"event": "message", "conversation": label, "conversation_id": space["name"],
-            "sender": chat.who(m.get("sender", {})), "message_id": m["name"],
+            "sender": chat.who(m.get("sender", {})), "mine": mine, "message_id": m["name"],
             "thread_id": thread.split("/")[-1] if thread else "", "reply": bool(m.get("threadReply")),
             "link": space.get("spaceUri", ""),
             "text": " ".join(triage._text(m, chat.who, TEXT_CAP).split()),
@@ -260,13 +260,14 @@ class Follow:
         out.sort(key=lambda sm: fmt.parse_ts(sm[1]["createTime"]))
         self._ctx = {m["name"]: [x for x in fetched[s] if fmt.parse_ts(x["createTime"]) < fmt.parse_ts(m["createTime"])]
                      [-CONTEXT:] + [m] for s, m in out}
-        return [line(*self._space(s), m) for s, m in out]  # labels were read in fetch: no API call can fail here
+        return [line(*self._space(s), m, targets.sender_is_me(m, me)) for s, m in out]  # labels were read in fetch
 
     def classify(self, events: list[dict], only: set[str]) -> list[dict]:
-        """Classify the new messages in `events` like inbox items (SubQ Snap when a key is set, else unclassified)
-        and keep those whose kind is in `only`; other events pass. Runs after `commit`, outside the state lock."""
+        """Classify the new messages from others in `events` like inbox items (SubQ Snap when a key is set, else
+        unclassified) and keep those whose kind is in `only`. My own messages (`--include-mine`) and other events
+        pass unclassified. Runs after `commit`, outside the state lock."""
         from . import server
-        msgs = [e for e in events if e["event"] == "message"]
+        msgs = [e for e in events if e["event"] == "message" and not e["mine"]]
         if not msgs:
             return events
         me = chat.me_id()
@@ -276,7 +277,7 @@ class Follow:
         by = {i.id: i for i in items}
         out = []
         for e in events:
-            if e["event"] != "message":
+            if e["event"] != "message" or e["mine"]:
                 out.append(e)
                 continue
             i = by[e["message_id"]]

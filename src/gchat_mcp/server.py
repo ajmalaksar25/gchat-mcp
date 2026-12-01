@@ -1368,6 +1368,7 @@ class ChatMessage(BaseModel):
     conversation: str
     conversation_id: str
     sender: str
+    mine: bool = False
     message_id: str
     thread_id: str = ""
     reply: bool = False
