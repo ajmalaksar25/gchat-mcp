@@ -176,6 +176,29 @@ the `inbox_settings` tool and stored in the state file.
   messages (message text, names, conversation ids) are removed before sending.
 - Nothing else: no telemetry by default, no update checks.
 
+## One server for many sessions (opt-in)
+
+By default every client session starts its own `gchat-mcp` over stdio. With dozens of sessions open that is dozens of
+Python processes (about 70 MB each on macOS). `gchat-mcp serve` runs one process for all of them, over streamable
+HTTP on `127.0.0.1` only. It acts as the one user who ran `gchat-mcp login`, like every stdio process does.
+
+```bash
+umask 077; openssl rand -base64 32 > ~/.config/gchat-mcp/shared-token   # the bearer token; mode 600 or it will not start
+gchat-mcp serve [--port 8757] [--token-file PATH] [--idle-minutes 10]
+```
+
+- Every request needs `Authorization: Bearer <token>` (constant-time compare; the token is never logged). `Host` must be
+  `127.0.0.1:<port>` or `localhost:<port>` and no `Origin` header is accepted, so a web page cannot reach it.
+- Client config: type `http`, url `http://127.0.0.1:8757/mcp`, keep the server name you use today (tool names do
+  not change). In Claude Code, `headersHelper` can print the header from the token file, so the token is never in a
+  config file: `"headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat ~/.config/gchat-mcp/shared-token)\""`.
+- Tool calls run in worker threads, so a slow call in one session does not hold up another. A session whose
+  client is gone is freed after `--idle-minutes`, and its long poll (`inbox_wait`, `messages_wait`) stops then.
+- Keep it running with a LaunchAgent (`KeepAlive`). After a restart the clients' old sessions answer 404 and an MCP
+  client starts a new one; an HTTP server that drops is reconnected by Claude Code.
+- Settings are read once by the server (`GCHAT_MCP_TZ`, `GCHAT_MCP_FOOTER`, `SUBQ_API_KEY`, ...): set them in the
+  server's environment, not in a client config.
+
 ## Approval (optional client hook)
 The server itself never asks for approval; the MCP client decides. The server can add a footer on its own (see
 Message footer below). In Claude Code, `hooks/gchat-footer.py` handles approval for every write tool:

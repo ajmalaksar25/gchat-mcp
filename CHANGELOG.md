@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- `get_attachment` writes the saved file whole (temp file, then rename), so two callers fetching the same
+  attachment never see a half-written file.
+
 ### Changed
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
   classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default
@@ -11,6 +15,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `gchat-mcp serve` (opt-in): one local process serves every client session over streamable HTTP on 127.0.0.1,
+  instead of one stdio process per session. Bearer token from a mode-600 file (`~/.config/gchat-mcp/shared-token`),
+  Host and Origin checks, a worker thread per tool call so a slow Chat call never stalls another session, and idle
+  sessions freed after `--idle-minutes`. stdio is still the default and unchanged. See README "One server for many
+  sessions".
 - `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
   `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.
 - `--chat` (and `--exclude`) accept a person's or space's name, resolved like `find_conversations`; an ambiguous or

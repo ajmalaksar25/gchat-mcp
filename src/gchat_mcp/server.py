@@ -37,13 +37,25 @@ mcp = FastMCP("gchat", instructions=(
     "user approves one and you call send_message with it."))
 
 
+SHARED = False  # set by `gchat-mcp serve`: one process serves many sessions, so sync tools must not stall the loop
+
+
 def tool(fn):
-    """Register an MCP tool whose whole run is one `chat.call()`: credentials load once, same grant throughout."""
+    """Register an MCP tool whose whole run is one `chat.call()`: credentials load once, same grant throughout.
+
+    Over stdio (one session per process) the sync body runs inline, as always. In the shared server it runs in a
+    worker thread, so a slow Chat call in one session never holds up another session's requests."""
     @functools.wraps(fn)
     def run(*a, **k):
         with chat.call():
             return fn(*a, **k)
-    mcp.tool()(run)
+
+    @functools.wraps(fn)
+    async def dispatch(*a, **k):
+        if not SHARED:
+            return run(*a, **k)
+        return await anyio.to_thread.run_sync(contextvars.copy_context().run, functools.partial(run, *a, **k))
+    mcp.tool()(dispatch)
     return run
 
 
@@ -389,7 +401,9 @@ def get_attachment(message_id: str, index: int = 0, quoted: bool = False) -> Cal
     data = chat.download(resource, ATTACH_CAP)
     ATTACH_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = ATTACH_DIR / f"{message_id.split('/')[-1]}_{int(quoted)}_{index}_{re.sub(r'[^\w.-]', '_', name)}"
-    path.write_bytes(data)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.part")  # two sessions can fetch the same attachment: swap it in whole
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
     content = [TextContent(type="text", text=f"{name} ({ctype}, {len(data) / 1024:.0f} KB) saved to {path}")]
     if ctype in IMAGE_TYPES and len(data) <= INLINE_IMAGE_CAP:
         content.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType=ctype))
@@ -1499,6 +1513,9 @@ def main() -> None:
     elif len(sys.argv) > 1 and sys.argv[1] == "watch":
         from . import watch
         sys.exit(watch.main(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "serve":
+        from . import shared
+        sys.exit(shared.main(sys.argv[2:]))
     else:
         from . import analytics
         ph = analytics.enable(mcp)
