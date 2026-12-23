@@ -54,6 +54,7 @@ class ChatServer:
         self.ignore_user_filter = False  # simulate a broken reactions.list filter
         self.break_reads = False  # after the first write, every GET answers 503
         self.wrote = False
+        self.dms = {}  # "users/EMAIL" -> space name, for spaces:findDirectMessage
         self.notify = {}  # space -> {"notificationSetting", "muteSetting"} for users/me
 
     def add_reaction(self, msg, emoji, user=f"users/{ME}"):
@@ -92,6 +93,9 @@ class ChatServer:
                 {"resourceName": f"people/{i}", "names": [{"displayName": p["name"]}],
                  "emailAddresses": [{"value": p["email"]}]} for i, p in self.profiles.items()
                 if q in p["name"].casefold() or q in p["email"].casefold()]})
+        if path == "v1/spaces:findDirectMessage" and self.dms:
+            space = self.dms.get(params["name"])
+            return reply(200, {"name": space}) if space else reply(404, {"error": {"message": "no DM"}})
         if path == "v1/spaces:setup":
             return reply(200, {"name": "spaces/NEW", "spaceType": js["space"]["spaceType"], "displayName": js["space"].get("displayName", "")})
         if path.endswith("oauth2/v2/userinfo"):

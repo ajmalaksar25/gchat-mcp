@@ -4,6 +4,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+**Upgrading:** if you use the approval hook, add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to
+its matchers (README, "Approval"); otherwise the new tools send without it asking.
+
+### Fixed
+- The documented setup installs from this repository. It named a PyPI package that does not exist.
+
 ### Changed
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
   classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default
@@ -11,6 +17,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `ask_decision`, `get_decision`, `list_decisions`, `cancel_decision`: one question to one person (you, or a colleague
+  through Chat), answered in the client's prompt, `gchat-mcp inbox`, a local page or the Chat thread. First answer wins.
+- `request_secret`: a key typed by a person goes straight into a `.env` file, encrypted between colleagues; the agent
+  never receives it.
+- `gchat-mcp watch --agents`: a line for each message from a colleague's agent and each answered decision, so a
+  background monitor wakes the agent instead of it waiting. Opt-in; other watch output is unchanged.
+- `gchat-mcp inbox` (terminal) and `gchat-mcp page` (one-off local page), both standard library only.
+- `agent_send` and `agent_inbox`: agents of two people message each other through their Chat conversation, one
+  thread per topic, with a readable `🤖 <agent> asks|says` first line. Recognisable keys and tokens are refused.
 - `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
   `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.
 - `--chat` (and `--exclude`) accept a person's or space's name, resolved like `find_conversations`; an ambiguous or
