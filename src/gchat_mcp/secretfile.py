@@ -46,17 +46,23 @@ DOTENV_RE = re.compile(DOUBLE + r"|'(?:\\'|[^'])*'|`(?:\\`|[^`])*`", re.S)
 
 def _values(text: str, name: str) -> list[tuple[int, int]]:
     """Where NAME's values stand; ValueError when that depends on who reads the file."""
-    found = _scan(text, name, SHELL_RE)
-    if found != _scan(text, name, DOTENV_RE):
+    found, open_ = _scan(text, name, DOTENV_RE)
+    if open_ or found != _scan(text, name, SHELL_RE)[0]:
         raise ValueError(f"{name} cannot be set safely: a quote in this .env file is not closed, or can be read in two "
                          "ways. Correct that line first.")
     return found
 
 
-def _scan(text: str, name: str, quotes: re.Pattern) -> list[tuple[int, int]]:
-    """After each `NAME=`, to the end of the line. Text inside another variable's quoted value over several lines is
+def _left_open(rest: str) -> bool:
+    """Whether a quote starts in the part of a line that is no plain NAME=value, and may go on over the next lines."""
+    rest = re.sub(r"(^|\s)#.*", "", rest)
+    return bool(re.search("=.*[\"'`]", rest) or re.search("[\"'`]", DOTENV_RE.sub("", rest)))
+
+
+def _scan(text: str, name: str, quotes: re.Pattern) -> tuple[list[tuple[int, int]], bool]:
+    """After each `NAME=`, to the end of the line; and whether a quote outside a plain value was left open. Text inside another variable's quoted value over several lines is
     not an assignment, even when it looks like one."""
-    out, at = [], 0
+    out, at, open_ = [], 0, False
     while at < len(text):
         end = at
         if m := ASSIGN_RE.match(text, at):
@@ -65,8 +71,10 @@ def _scan(text: str, name: str, quotes: re.Pattern) -> list[tuple[int, int]]:
         line = re.compile(r"[^\r\n]*").match(text, end).end()
         if m and m[1] == name:
             out.append((text.index("=", m.end(1)) + 1, line))
+        if not m or end > m.end():  # no assignment, or what follows a quoted value
+            open_ = open_ or _left_open(text[end:line])
         at = line + 1
-    return out
+    return out, open_
 
 
 def _read(p: Path) -> str:
@@ -90,7 +98,7 @@ def check_old(p: Path, name: str) -> None:
 def _quoted(value: str) -> str:
     if re.fullmatch(r"[\w./:@%+=,-]*", value):
         return value
-    if "'" not in value:
+    if "'" not in value and not value.endswith("\\"):  # dotenv libraries read \' as a quote inside the value
         return f"'{value}'"
     return '"' + re.sub(r'([\\"$`])', r"\\\1", value) + '"'
 

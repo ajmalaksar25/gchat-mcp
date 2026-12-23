@@ -97,6 +97,8 @@ def test_a_key_right_after_enter_never_joins_a_secret(box, home):
 
 
 def test_ctrl_c_always_ends_the_inbox(box):
+    box.feed([tui.Paste("quit")])
+    assert box.running
     box.feed(["enter", "quit"])
     assert not box.running
     box.running, box.deaf = True, time.monotonic() + 5
@@ -161,7 +163,9 @@ def test_a_question_changed_on_screen_starts_over(box, keys):
     box.show_chat([], "could not be read")
     box.show_chat([asks("No", "Yes")], "")
     assert "just changed" in screen(box) and (box.option, box.typing, box.text) == (-1, "", "")
+    until = box.deaf
     box.feed(["1", "enter"])  # typed before they could see it
+    assert box.deaf >= until
     box.deaf = 0
     box.feed(["enter"])
     assert box.sent_calls == []

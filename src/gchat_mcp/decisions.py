@@ -396,12 +396,15 @@ def post(space: str, text: str, thread: str = "") -> dict:
     params, body = {"requestId": secrets.token_hex(16)}, {"text": text}
     if thread:
         params["messageReplyOption"], body["thread"] = "REPLY_MESSAGE_OR_FAIL", {"name": thread}
-    for last in (False, True):
-        try:
+    try:
+        return chat.post(f"{space}/messages", "messages.create", params, body)
+    except chat.ApiError as lost:
+        if lost.status != "network error":
+            raise
+        try:  # it may have arrived: with the same requestId Chat does not post it twice
             return chat.post(f"{space}/messages", "messages.create", params, body)
-        except chat.ApiError as e:  # it may have arrived: with the same requestId Chat does not post it twice
-            if last or e.status != "network error":
-                raise
+        except chat.ApiError:
+            raise lost from None  # a refusal now says nothing about the first one
 
 
 def send(d: Decision, space: str) -> Decision:
@@ -444,11 +447,15 @@ def _note(d: Decision, **known) -> None:
 def _find(d: Decision) -> bool:
     """Look for a question whose sending Chat did not confirm."""
     from . import chat, fmt, targets
-    me, want = chat.me_id(), {**parse_ask(*agents.parse(ask_text(d))[1:]), "context": ""}
+
+    def asked(msg: tuple[str, str, str]) -> dict:  # all of it: the same words can ask about something else
+        got = parse_ask(*msg[1:])
+        return {**got, "context": one_line(got["context"])}
+    me, want = chat.me_id(), asked(agents.parse(ask_text(d)))
     since = fmt.rfc3339(datetime.fromtimestamp(d.created - 300, timezone.utc))  # the clocks may differ
     for m in chat.messages(d.space, since, cap=PER_SPACE)[0]:
         msg = agents.parse(_text(m))
-        if msg and targets.sender_is_me(m, me) and {**parse_ask(*msg[1:]), "context": ""} == want:
+        if msg and targets.sender_is_me(m, me) and asked(msg) == want:
             d.message, d.thread = m["name"], m.get("thread", {}).get("name", "")
             _note(d, message=d.message, thread=d.thread)
             return True
@@ -488,13 +495,13 @@ def refresh(d: Decision) -> list[str]:
 
     def at(m: dict) -> float:  # an edited message counts from its edit: it may only then have become an answer
         return max(fmt.parse_ts(t).timestamp() for t in (m["createTime"], m.get("lastUpdateTime")) if t)
-    # an answer after my question was edited may be to other words; a sealed secret names what it is for
-    edited = next((at(m) for m in found if m["name"] == d.message and m.get("lastUpdateTime") and d.kind != "secret"), None)
+    # once my question was edited, nobody can tell which words an answer was to; a sealed secret names what it is for
+    edited = d.kind != "secret" and any(m["name"] == d.message and m.get("lastUpdateTime") for m in found)
     for m in sorted(found, key=at):  # the first answer wins
         if m["name"] == d.message or targets.sender_is_me(m, me) or m.get("sender", {}).get("type") == "BOT":
             continue
         given = at(m)
-        if given > d.expires or (edited and given >= edited):
+        if given > d.expires or edited:
             continue
         a, by = read_answer(d, _text(m)), chat.who(m.get("sender", {}))
         if a and "sealed" in a:

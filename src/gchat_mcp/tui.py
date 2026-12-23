@@ -125,11 +125,11 @@ class Inbox:
     def feed(self, keys: list[str]) -> None:
         """What one read of the terminal gave. A terminal without bracketed paste sends a paste as keys: line breaks
         in the middle of one read give it away, and none of it may be taken for commands."""
-        if "quit" in keys:  # Ctrl-C always works
+        if any(k == "quit" and not isinstance(k, Paste) for k in keys):  # Ctrl-C always works
             return self.key("quit")
         now = time.monotonic()
         if now < self.deaf:
-            self.deaf = now + 0.5
+            self.deaf = max(self.deaf, now + 0.5)
             return
         if "enter" in keys[:-1] and not any(isinstance(k, Paste) for k in keys):
             keys, self.deaf = [Paste("".join("\n" if k == "enter" else k for k in keys if len(k) == 1 or k == "enter"))], now + 0.5

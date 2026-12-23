@@ -176,6 +176,9 @@ def test_env_file_text_inside_another_value_is_not_touched(home):
 @pytest.mark.parametrize("text", [
     "CONFIG='it\\'s\nKEY=inner\nend'\n",  # a shell sees KEY on line 2, dotenv does not
     "MSG='never closed\n",  # the quotes of the new value would close it
+    "'CONFIG'='a\nKEY=inner\nb'\n",  # python-dotenv allows a quoted name
+    "'CONFIG'='C:\\'\n",
+    "CONFIG='a'\"\nKEY=inner\n\"\n",  # a shell joins the two
 ])
 def test_env_file_with_unclear_quotes_is_left_alone(home, text):
     f = home / ".env"
@@ -187,11 +190,11 @@ def test_env_file_with_unclear_quotes_is_left_alone(home, text):
 
 def test_env_file_with_ordinary_quotes_still_works(home):
     f = home / ".env"
-    before = "# don't touch\nPATH_='C:\\dir\\'\nA='it\\'s' # x\nB=it's\nC='x'\n"
+    before = "# don't touch\nexport 'odd line'\nQ=\"x\" # it's\nPATH_='C:\\dir\\'\nA='it\\'s' # x\nB=it's\nC='x'\n"
     f.write_text(before)
     secretfile.write(str(f), "KEY", "back\\slash's")
     secretfile.write(str(f), "KEY", "ends with \\")
-    assert f.read_text() == before + "KEY='ends with \\'\n"
+    assert f.read_text() == before + 'KEY="ends with \\\\"\n'
 
 
 def test_two_keys_saved_at_once_both_stay(home, monkeypatch):
@@ -277,7 +280,7 @@ def test_an_old_value_over_several_lines_is_left_alone(home):
     assert f.read_text() == 'KEY="old\nmore"\nA=1\n'
     f.write_text('KEY="old \\" one"  # note\n')
     assert "check that your app loads it" in secretfile.write(str(f), "KEY", "ends\\")
-    assert f.read_text() == "KEY='ends\\'\n"
+    assert f.read_text() == 'KEY="ends\\\\"\n'  # python-dotenv cannot read 'ends\\'
 
 
 # --- asking my user through the client
@@ -440,8 +443,8 @@ def test_an_answer_to_an_edited_question_does_not_count(srv):
     del srv.messages["spaces/DM1/messages/r1"]
     r = ask_dana(srv, **ASK)
     srv.messages[decisions.get(r["id"]).message]["lastUpdateTime"] = soon(50)
-    reply_from(srv, "2", "r5", at=40)  # before the edit: to the question as it was asked
-    assert call("get_decision", decision_id=r["id"])["choice"] == "Wait"
+    reply_from(srv, "2", "r5", at=40)  # Chat tells only the last edit: there may have been one before this
+    assert call("get_decision", decision_id=r["id"])["status"] == "open"
 
 
 def test_cancelling_never_drops_a_secret_that_cannot_be_saved(srv, home):
@@ -455,6 +458,15 @@ def test_cancelling_never_drops_a_secret_that_cannot_be_saved(srv, home):
     assert VALUE in (home / "gone" / ".env").read_text()
 
 
+def test_an_answer_about_something_else_is_not_taken_for_a_lost_question(srv, monkeypatch):
+    first = ask_dana(srv, **ASK, context="Staging")
+    srv.messages[decisions.get(first["id"]).message]["createTime"] = soon(0)
+    reply_from(srv, "1")
+    monkeypatch.setattr(chat, "post", lambda path, call_, *a: (_ for _ in ()).throw(chat.ApiError(call_, "network error", "x")))
+    r = ask_dana(srv, **ASK, context="Production")
+    assert r["status"] == "open" and "not in the conversation" in r["next"]
+
+
 @pytest.mark.parametrize("arrived", [True, False])
 def test_a_question_chat_did_not_confirm(srv, home, monkeypatch, arrived):
     real, ids = chat.post, []
@@ -463,7 +475,7 @@ def test_a_question_chat_did_not_confirm(srv, home, monkeypatch, arrived):
         ids.append(params["requestId"])
         if arrived and len(ids) == 1:
             srv.messages[real(path, call_, params, body)["name"]]["createTime"] = soon(0)
-        raise chat.ApiError(call_, "network error", "timed out")
+        raise chat.ApiError(call_, *(("network error", "timed out") if len(ids) == 1 else (403, "no")))
     monkeypatch.setattr(chat, "post", lost)
     r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
     monkeypatch.setattr(chat, "post", real)
