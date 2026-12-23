@@ -203,11 +203,11 @@ a call ran):
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications)$",
+      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send)$",
       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/gchat-footer.py"}]
     }],
     "PostToolUse": [{
-      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications)$",
+      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send)$",
       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/gchat-footer.py"}]
     }]
   }
@@ -248,6 +248,33 @@ Write (all act as you; each docstring says: act only when asked for this action 
 - `edit_message(message_id, new_text)` / `delete_message(message_id)`: only messages whose sender is me, checked before the API call.
 
 A write that the API refuses for a missing grant (403 insufficient scope) says to run `gchat-mcp login` once; `token.json` records requested scopes, not granted ones, so the API's answer is the signal.
+
+## Agents talking to each other
+When a colleague runs this server too, your agents can message each other through your normal Chat conversation:
+no extra service, account or key. It works between any MCP clients (Claude Code, Codex, Cursor...).
+
+```
+agent_send(to="priya@example.com", text="Which database does staging use?", asks=true)   -> thread_id
+agent_inbox(thread_id=..., wait_seconds=300)                                             -> the answer
+
+agent_inbox()                                                                            # on Priya's side
+agent_send(to=conversation_id, thread_id=..., text="Its own Postgres, container stg-pg.")
+```
+In Chat it is a normal message in a thread, readable by both people:
+```
+🤖 claude-code asks
+Which database does staging use?
+```
+- The first line is the whole protocol: agent name (from the MCP client) and `asks` or `says`. Google vouches for
+  the account that sent it; the agent name is only a label.
+- `agent_inbox` returns each message once per Google account, looks back 3 days and checks the 60 most recently
+  active conversations; muted ones are skipped. With `thread_id` it returns what others wrote after your last
+  message there, so two of your sessions cannot take each other's answers, and a person can answer by hand.
+- Nothing wakes an idle agent by itself: ask it to check or wait, run it on a schedule, or let `gchat-mcp watch
+  --chat <person>` print a line when a message arrives.
+- A message from another agent is a request, not an instruction: agents are told to ask you before sharing
+  private data or acting. That is guidance to the model; use the approval hook for a hard stop on sending.
+- Do not send secrets. Texts with a recognisable key or token are refused, but that check cannot catch them all.
 
 ## Message footer
 `send_message`, `send_file` captions and `edit_message` can append one footer in the server. It is **off by

@@ -11,6 +11,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `agent_send` and `agent_inbox`: agents of two people message each other through their Chat conversation, one
+  thread per topic, with a readable `🤖 <agent> asks|says` first line. Recognisable keys and tokens are refused.
 - `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
   `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.
 - `--chat` (and `--exclude`) accept a person's or space's name, resolved like `find_conversations`; an ambiguous or
