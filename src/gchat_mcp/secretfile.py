@@ -138,7 +138,11 @@ def write(path: str, name: str, value: str) -> str:
         f"{name} has a quote, backslash or ${{...}}, which .env readers treat differently: check that your app loads it.")
     seen = "Every user of this computer can read the file: run chmod 600 on it." if mode & 0o004 and not (
         is_wsl() and str(p).startswith("/mnt/")) else ""  # Windows drives in WSL always look like that
-    return " ".join(x for x in (odd, seen, _git_warning(p)) if x)
+    lines = len(re.findall(rf"^[ \t]*(?:export[ \t]+)?{name}[ \t]*=", old, re.M))
+    inner = "" if lines <= len(places) else (
+        f"The file also has a line `{name}=...` inside another variable's quoted value, which was left as it is: if that is "
+        "an old value, a quote above it is not closed.")
+    return " ".join(x for x in (odd, inner, seen, _git_warning(p)) if x)
 
 
 def _git_warning(p: Path) -> str:

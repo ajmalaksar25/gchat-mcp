@@ -1532,7 +1532,7 @@ def _agent_new(since: datetime, seen: dict[str, str]) -> tuple[list[AgentMessage
         seen[s["name"]] = s.get("lastActiveTime", "")
         if res[1]:
             notes.append(f"{s['name']}: only the newest {MAX_PER_SPACE} messages were checked.")
-        found += [(s["name"], m) for m in res[0] if not targets.sender_is_me(m, me) and m["sender"].get("type") != "BOT"
+        found += [(s["name"], m) for m in res[0] if not targets.sender_is_me(m, me) and m.get("sender", {}).get("type") != "BOT"
                   and agents.parse(m.get("formattedText") or m.get("text", ""))]
     found.sort(key=lambda sm: fmt.parse_ts(sm[1]["createTime"]))
     out = [(m["name"], _agent_message(s, m)) for s, m in found]  # built first: once recorded, nothing may fail
@@ -1777,6 +1777,8 @@ async def get_decision(ctx: Context, decision_id: str, wait_seconds: int = 0) ->
         return _decision_result(d, [])
     if d.space:
         return await _wait_chat(ctx, d, wait_seconds)
+    if d.asked_to:  # stored by an earlier version that stopped while sending: never a question for my user
+        return _decision_result(d, [], f"It is not certain that this reached {d.asked_to}: cancel it and ask again.")
     return await _ask_here(ctx, d, wait_seconds) if wait_seconds > 0 else _decision_result(d, [])
 
 

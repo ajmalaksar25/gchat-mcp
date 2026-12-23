@@ -71,7 +71,7 @@ class Agents:
     def poll(self) -> tuple[list[dict], Exception | None]:
         """One look at Chat. A request whose thread cannot be read does not silence the rest."""
         error, out, notes = None, [], []
-        for d, _, e in server._fan(decisions.refresh, [d for d in decisions.all_() if d.unsettled and d.space]):
+        for d, _, e in server._fan(decisions.refresh, decisions.in_chat()):
             if isinstance(e, auth.AuthError):
                 raise e
             if isinstance(e, ValueError):  # on this computer, such as a folder that is gone; Chat is fine

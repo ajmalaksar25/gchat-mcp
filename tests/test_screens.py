@@ -88,6 +88,22 @@ def test_a_paste_cut_anywhere_is_still_a_paste():
     assert read("\x1b[A\x1b") == ["up", "esc"] and read("[200~never ends") == [] and read("\x03") == ["quit"]
 
 
+def test_a_key_right_after_enter_never_joins_a_secret(box, home):
+    add("API_KEY", (), secret=True, save_to=str(home / ".env"))
+    box.local = decisions.all_()
+    press(box, "enter", "enter", *"s3cret")
+    box.feed(["enter", "j"])
+    assert box.text == "" and "more than one line" in box.status and box.sent_calls == []
+
+
+def test_ctrl_c_always_ends_the_inbox(box):
+    box.feed(["enter", "quit"])
+    assert not box.running
+    box.running, box.deaf = True, time.monotonic() + 5
+    box.feed(["quit"])
+    assert not box.running
+
+
 def test_two_enters_answer_nothing(box):
     add()
     box.local = decisions.all_()

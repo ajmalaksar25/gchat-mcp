@@ -166,8 +166,8 @@ def test_env_file_keeps_other_lines_and_mode(home):
 def test_env_file_text_inside_another_value_is_not_touched(home):
     f = home / ".env"
     f.write_text('CONFIG="a\nKEY=old\nb"\nQ="say \\"hi\\"" # note\n')
-    secretfile.write(str(f), "KEY", "new")
-    secretfile.write(str(f), "Q", "q")
+    assert "inside another variable" in secretfile.write(str(f), "KEY", "new")
+    assert "inside another variable" not in secretfile.write(str(f), "Q", "q")
     assert f.read_text() == 'CONFIG="a\nKEY=old\nb"\nQ=q\nKEY=new\n'
     secretfile.write(str(f), "KEY", "newer")
     assert f.read_text().endswith("\nKEY=newer\n") and f.read_text().count("newer") == 1
@@ -529,6 +529,40 @@ def test_a_conversation_that_is_gone(srv, monkeypatch):
     late(r["id"])
     got = call("get_decision", decision_id=r["id"])
     assert got["status"] == "expired" and "not a yes" in got["next"] and decisions.get(r["id"]).at
+
+
+def test_a_question_cut_off_while_sending_is_found_again_and_never_put_to_my_user(srv, monkeypatch):
+    real = decisions._note
+    monkeypatch.setattr(decisions, "_note", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    r = ask_dana(srv, **ASK)
+    assert r["status"] == "open"
+    monkeypatch.setattr(decisions, "_note", real)
+    d = decisions.get(r["id"])
+    assert not d.message and d not in decisions.in_chat()  # perhaps still being sent by another process
+    [m] = [m for m in srv.messages.values() if "Ship it?" in m["text"]]
+    m["createTime"] = soon(0)
+    reply_from(srv, "2")
+    assert call("get_decision", answers("accept", {"answer": "1. Approve"}, delay=1.2), decision_id=r["id"],
+                wait_seconds=1)["choice"] == "Wait"
+    lost = decisions.save(ask(asked_to="Dana"))  # no conversation stored
+    got = call("get_decision", answers("accept", {"answer": "1. Postgres"}, delay=1.2), decision_id=lost.id, wait_seconds=2)
+    assert got["status"] == "open" and "not certain" in got["next"]
+
+
+def test_a_question_in_a_conversation_that_is_gone_can_be_cancelled(srv, monkeypatch):
+    r = ask_dana(srv, **ASK)
+    monkeypatch.setattr(chat, "messages", lambda *a, **k: (_ for _ in ()).throw(chat.ApiError("messages", 404, "gone")))
+    assert "Cancelled" in str(call("cancel_decision", decision_id=r["id"]))
+    assert decisions.get(r["id"]).status == "cancelled" and len([x for x in srv.log if x[0] == "POST"]) == 1
+
+
+def test_a_message_without_a_sender_stops_nothing(srv):
+    srv.dms = {"users/dana@x.com": "spaces/DM1"}
+    for i, text in enumerate(("🤖 codex asks for a decision\nShip?\n\n[1] a\n[2] b", "🤖 codex asks\nwhich branch?", "🤖 codex withdraws the question\nx")):
+        put(srv, "DM1", f"n{i}", soon(-30 + i), "222", text, "new")
+        del srv.messages[f"spaces/DM1/messages/n{i}"]["sender"]
+    assert "messages" in call("agent_inbox")
+    assert decisions._open_in({"name": "spaces/DM1"}, list(srv.messages.values())[::-1], ME) == []
 
 
 def test_a_sign_in_without_chat_access_ends_nothing(srv, monkeypatch):

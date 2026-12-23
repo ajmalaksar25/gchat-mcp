@@ -84,8 +84,9 @@ def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str, lea
             + "</details>")
     if d.kind == "secret":
         fields = ('<label class="field">Value<textarea class="secret" name="secret" rows="1" autocomplete="off" '
-                  'autocapitalize="off" spellcheck="false" autofocus></textarea></label>')  # keeps line breaks, so that
-        # a value of several lines is refused; a password field would join them without a word
+                  'autocapitalize="off" spellcheck="false" data-gramm="false" data-gramm_editor="false" '
+                  'data-enable-grammarly="false" autofocus></textarea></label>')  # writing assistants stay out. It keeps
+        # line breaks, so that a value of several lines is refused; a password field would join them without a word
     else:
         rec = '<small class="soft">Recommended</small>'
         fields = "<fieldset>" + "".join(

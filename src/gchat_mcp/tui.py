@@ -125,6 +125,8 @@ class Inbox:
     def feed(self, keys: list[str]) -> None:
         """What one read of the terminal gave. A terminal without bracketed paste sends a paste as keys: line breaks
         in the middle of one read give it away, and none of it may be taken for commands."""
+        if "quit" in keys:  # Ctrl-C always works
+            return self.key("quit")
         now = time.monotonic()
         if now < self.deaf:
             self.deaf = now + 0.5
@@ -135,7 +137,7 @@ class Inbox:
             self._paste(k) if isinstance(k, Paste) else self.key(k)
 
     def _paste(self, text: str) -> None:
-        text = "\n".join(text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n"))
+        text = "\n".join(text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n").split("\n"))
         if not self.typing:
             self.status = "Nothing was pasted: press r to write an answer first."
         elif self.typing == "secret" and "\n" in text:
@@ -338,7 +340,7 @@ class Worker(threading.Thread):
                 with chat.call():
                     found = self.incoming.scan()
                     note = self.incoming.unread
-                    for d in decisions.all_():
+                    for d in decisions.in_chat():
                         try:
                             decisions.refresh(d)
                         except Exception as e:  # noqa: BLE001 (one that fails must not hide the others)

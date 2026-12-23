@@ -74,6 +74,10 @@ class Unclear(ValueError):
     """An answer in Chat could not be tied to this question any more. The request can still be withdrawn."""
 
 
+class Gone(Unclear):
+    """The conversation cannot be read any more."""
+
+
 def is_dm(space: dict) -> bool:
     """A conversation with exactly one other person: only there is it clear who asks and who answers."""
     return space.get("spaceType") == "DIRECT_MESSAGE" and not space.get("singleUserBotDm")
@@ -406,6 +410,7 @@ def send(d: Decision, space: str) -> Decision:
     if d.kind == "secret":
         private, d.key = secretfile.new_key()
     from . import chat
+    d.space = space
     save(d, private)  # first: a question whose key or record could not be stored must not go out
     try:
         posted = post(space, ask_text(d))
@@ -413,15 +418,13 @@ def send(d: Decision, space: str) -> Decision:
         if isinstance(e.status, int) and e.status < 500:  # refused
             _forget(d)
             raise
-        d.space = space  # it may be there: keep the key, and `refresh` looks for it
-        _note(d, space=space)
-        return d
+        return d  # it may be there: keep the key, and `refresh` looks for it
     except BaseException:
         _forget(d)
         raise
-    d.space, d.message, d.thread = space, posted["name"], posted.get("thread", {}).get("name", "")
-    _write(root() / f"{d.id}.json", asdict(d))
-    with contextlib.suppress(chat.ApiError, OSError):  # `refresh` looks again
+    d.message, d.thread = posted["name"], posted.get("thread", {}).get("name", "")
+    with contextlib.suppress(chat.ApiError, OSError):  # it was sent: `refresh` finds it, and looks again
+        _note(d, message=d.message, thread=d.thread)
         _read_back(d)
     return d
 
@@ -452,6 +455,11 @@ def _find(d: Decision) -> bool:
     return False
 
 
+def in_chat() -> list[Decision]:
+    """The requests to look up in Chat. One being sent at this moment, by another process, is left alone."""
+    return [d for d in all_() if d.unsettled and d.space and (d.message or time.time() - d.created > 60)]
+
+
 def refresh(d: Decision) -> list[str]:
     """Look for a colleague's answer to a request sent from here and record it; one that expired without an answer
     is then settled as expired. Returns their other replies."""
@@ -476,7 +484,7 @@ def refresh(d: Decision) -> list[str]:
         if over:  # the conversation is gone for me: no answer will be read any more
             _expire(d)
             return []
-        raise ValueError(f"The conversation with {d.asked_to} cannot be read any more ({e}).") from e
+        raise Gone(f"The conversation with {d.asked_to} cannot be read any more ({e}).") from e
 
     def at(m: dict) -> float:  # an edited message counts from its edit: it may only then have become an answer
         return max(fmt.parse_ts(t).timestamp() for t in (m["createTime"], m.get("lastUpdateTime")) if t)
@@ -524,13 +532,15 @@ def _expire(d: Decision) -> None:
 
 def cancel(d: Decision) -> str:
     """Withdraw it. Returns the Chat message that tells a colleague so, if any."""
-    sent = ""
+    sent, gone = "", False
     if d.space:
-        with contextlib.suppress(Unclear):
+        try:
             refresh(d)  # they may have answered already: then that counts, and it must not be lost
+        except Unclear as e:
+            gone = isinstance(e, Gone)  # nobody can be told there
     if (status := get(d.id).status) != OPEN:
         raise ValueError(f"This request is already {status}.")
-    if d.message:  # first, so a failure here leaves it open and can be tried again
+    if d.message and not gone:  # first, so a failure here leaves it open and can be tried again
         sent = post(d.space, f"🤖 {d.asked_by} {WITHDRAWS}\nNo answer needed any more.", d.thread)["name"]
     end(d, CANCELLED)
     return sent
@@ -550,16 +560,16 @@ def _open_in(space: dict, msgs: list[dict], me: str) -> list[Decision]:
     waiting: dict[str, tuple[str, Decision]] = {}  # thread -> (sender, request)
     for m in reversed(msgs):
         thread, text = m.get("thread", {}).get("name", ""), _text(m)
-        msg, held = agents.parse(text), waiting.get(thread)
+        msg, held, by = agents.parse(text), waiting.get(thread), m.get("sender", {})
         if targets.sender_is_me(m, me):
             if held and (held[1].kind == "text" or read_answer(held[1], text)):
                 del waiting[thread]
-        elif msg and msg[1] in (agents.ASKS, DECISION, SECRET) and m["sender"].get("type") != "BOT":
+        elif msg and msg[1] in (agents.ASKS, DECISION, SECRET) and by.get("name") and by.get("type") != "BOT":
             d = _incoming(space, m, msg[1], msg[0], msg[2])
             waiting.pop(thread, None)
             if d.kind != "broken":
-                waiting[thread] = (m["sender"]["name"], d)
-        elif msg and msg[1] == WITHDRAWS and held and held[0] == m["sender"]["name"]:
+                waiting[thread] = (by["name"], d)
+        elif msg and msg[1] == WITHDRAWS and held and held[0] == by.get("name"):
             del waiting[thread]
     return [d for _, d in waiting.values() if time.time() < d.expires]
 
