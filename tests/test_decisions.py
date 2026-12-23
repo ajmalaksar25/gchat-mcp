@@ -531,6 +531,19 @@ def test_a_conversation_that_is_gone(srv, monkeypatch):
     assert got["status"] == "expired" and "not a yes" in got["next"] and decisions.get(r["id"]).at
 
 
+def test_a_sign_in_without_chat_access_ends_nothing(srv, monkeypatch):
+    r = ask_dana(srv, **ASK)
+    put(srv, "DM1", "r1", soon(-60), "222", "1", "new")
+    late(r["id"])
+
+    def refused(*a, **k):
+        raise chat.ApiError("messages", 403, "Request had insufficient authentication scopes.")
+    with monkeypatch.context() as m:
+        m.setattr(chat, "messages", refused)
+        call("get_decision", decision_id=r["id"])
+    assert decisions.get(r["id"]).unsettled and call("get_decision", decision_id=r["id"])["choice"] == "Approve"
+
+
 def test_a_refused_secret_does_not_pass_on_what_was_typed(srv, home):
     r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
     reply_from(srv, "🚫 Declined\nhunter2-plain")

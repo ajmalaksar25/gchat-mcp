@@ -471,7 +471,7 @@ def refresh(d: Decision) -> list[str]:
         # without its thread, any "1" in the conversation would look like the answer
         found = chat.messages(d.space, "", d.thread, 500)[0] if d.thread else []
     except chat.ApiError as e:
-        if e.status not in (403, 404) or "SCOPE" in (e.reason or ""):
+        if e.status not in (403, 404) or e.scope_missing:  # signing in again gives access back
             raise
         if over:  # the conversation is gone for me: no answer will be read any more
             _expire(d)
