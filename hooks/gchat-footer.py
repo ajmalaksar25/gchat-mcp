@@ -29,6 +29,9 @@ FOOTER_ON = bool(FOOTER) and FOOTER.lower() != "off"
 TEXT_ARG = {"send_message": "messageText", "send_file": "text", "edit_message": "new_text"}
 ASK = os.environ.get("GCHAT_MCP_HOOK_ASK", "session").strip().lower()
 ALWAYS_ASK = {"delete_message"}
+# These can also run without contacting anyone, and then this hook does not ask. So that such a run never counts as the
+# approval of a refused one, they are approved for the session only when Claude Code names the call (tool_use_id).
+ALSO_LOCAL = {"ask_decision", "request_secret", "cancel_decision"}
 APPROVALS = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "gchat-mcp" / "hook-approvals"
 KEEP_SECONDS = 3 * 86400
 
@@ -213,7 +216,7 @@ if changed:
     out["updatedInput"] = tool_input
 decision = decide(event, tool, changed)
 if (decision == "ask" and ASK == "session" and tool not in ALWAYS_ASK and session
-        and event.get("permission_mode") == "bypassPermissions"):
+        and (call or tool not in ALSO_LOCAL) and event.get("permission_mode") == "bypassPermissions"):
     mark_asked(session, tool_name, call)
 if decision:
     shown = {**tool_input, "path": str(event["tool_input"].get("path"))} if tool == "send_file" else tool_input

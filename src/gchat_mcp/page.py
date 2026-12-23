@@ -156,6 +156,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def form(self, status: int, error: str) -> None:
         s = self.server
+        if s.closing:  # a form shown now could be sent after the port is free
+            return self.reply(200, lambda n: closed("This page has closed", f"{error} Open it again from your agent or "
+                                                    "the inbox.".strip(), n))
         s.stop = max(s.stop, time.monotonic() + s.lifetime)  # opened again, or a mistake to correct: full time again
         leave = max(1, int(s.stop - time.monotonic()) - LEAVE)
         self.reply(status, lambda n: form(s.d, s.thread, error, n, leave))
@@ -175,9 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if status := ("settled" if s.done else s.settled()):
             return self.reply(200, lambda n: closed(f"Already {status}", "You can close this tab.", n))
-        if s.closing:
-            return self.reply(200, lambda n: closed("This page has closed", "Open it again from your agent or the inbox.", n))
-        s.forms += 1
+        s.forms += not s.closing
         self.form(200, "")
 
     def do_POST(self):

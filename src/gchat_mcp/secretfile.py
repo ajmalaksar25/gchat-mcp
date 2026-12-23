@@ -38,17 +38,29 @@ def target(path: str) -> Path:
 
 
 ASSIGN_RE = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*=[ \t]*")
-QUOTED_RE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'|`[^`]*`", re.S)
+DOUBLE = r"\"(?:[^\"\\]|\\.)*\""
+# A shell ends '...' at the next quote; the dotenv libraries skip a \' in it.
+SHELL_RE = re.compile(DOUBLE + r"|'[^']*'|`[^`]*`", re.S)
+DOTENV_RE = re.compile(DOUBLE + r"|'(?:\\'|[^'])*'|`(?:\\`|[^`])*`", re.S)
 
 
 def _values(text: str, name: str) -> list[tuple[int, int]]:
-    """Where NAME's values stand (after the `=`, to the end of the line). Text inside another variable's quoted value
-    over several lines is not an assignment, even when it looks like one."""
+    """Where NAME's values stand; ValueError when that depends on who reads the file."""
+    found = _scan(text, name, SHELL_RE)
+    if found != _scan(text, name, DOTENV_RE):
+        raise ValueError(f"{name} cannot be set safely: a quote in this .env file is not closed, or can be read in two "
+                         "ways. Correct that line first.")
+    return found
+
+
+def _scan(text: str, name: str, quotes: re.Pattern) -> list[tuple[int, int]]:
+    """After each `NAME=`, to the end of the line. Text inside another variable's quoted value over several lines is
+    not an assignment, even when it looks like one."""
     out, at = [], 0
     while at < len(text):
         end = at
         if m := ASSIGN_RE.match(text, at):
-            quoted = QUOTED_RE.match(text, m.end())
+            quoted = quotes.match(text, m.end())
             end = quoted.end() if quoted else m.end()
         line = re.compile(r"[^\r\n]*").match(text, end).end()
         if m and m[1] == name:
@@ -109,6 +121,8 @@ def write(path: str, name: str, value: str) -> str:
         new = new[:a] + _quoted(value) + new[b:]
     if not places:
         new = old + (eol if old and not old.endswith("\n") else "") + f"{name}={_quoted(value)}{eol}"
+    if {new[a:b] for a, b in _values(new, name)} != {_quoted(value)}:  # an earlier quote is still open there
+        raise ValueError(f"{name} cannot be set safely: a quote in {p} is not closed. Correct that line first.")
     mode = p.stat().st_mode & 0o777 if p.exists() else 0o600
     tmp = p.with_name(f".env.tmp{secrets.token_hex(6)}")
     try:

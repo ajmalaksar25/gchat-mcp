@@ -173,6 +173,27 @@ def test_env_file_text_inside_another_value_is_not_touched(home):
     assert f.read_text().endswith("\nKEY=newer\n") and f.read_text().count("newer") == 1
 
 
+@pytest.mark.parametrize("text", [
+    "CONFIG='it\\'s\nKEY=inner\nend'\n",  # a shell sees KEY on line 2, dotenv does not
+    "MSG='never closed\n",  # the quotes of the new value would close it
+])
+def test_env_file_with_unclear_quotes_is_left_alone(home, text):
+    f = home / ".env"
+    f.write_text(text)
+    with pytest.raises(ValueError, match="cannot be set safely"):
+        secretfile.write(str(f), "KEY", VALUE)
+    assert f.read_text() == text
+
+
+def test_env_file_with_ordinary_quotes_still_works(home):
+    f = home / ".env"
+    before = "# don't touch\nPATH_='C:\\dir\\'\nA='it\\'s' # x\nB=it's\nC='x'\n"
+    f.write_text(before)
+    secretfile.write(str(f), "KEY", "back\\slash's")
+    secretfile.write(str(f), "KEY", "ends with \\")
+    assert f.read_text() == before + "KEY='ends with \\'\n"
+
+
 def test_two_keys_saved_at_once_both_stay(home, monkeypatch):
     ds = [decisions.save(decisions.new(f"KEY{i}", secret=True, save_to=str(home / ".env"))) for i in range(6)]
     real = secretfile._read
@@ -397,6 +418,63 @@ def test_a_message_edited_into_an_answer_after_the_end_does_not_count(srv):
     srv.messages["spaces/DM1/messages/r1"]["lastUpdateTime"] = soon(-1)
     late(r["id"])
     assert call("get_decision", decision_id=r["id"])["status"] == "expired"
+
+
+def test_the_first_answer_wins_also_when_an_older_message_is_edited_later(srv):
+    r = ask_dana(srv, **ASK)
+    reply_from(srv, "1", "r1", at=10)  # was "let me check"
+    reply_from(srv, "2", "r2", at=20)
+    srv.messages["spaces/DM1/messages/r1"]["lastUpdateTime"] = soon(30)
+    assert call("get_decision", decision_id=r["id"])["choice"] == "Wait"
+
+
+def test_an_answer_to_an_edited_question_does_not_count(srv):
+    r = ask_dana(srv, **ASK)
+    q = srv.messages[decisions.get(r["id"]).message]
+    q["text"], q["lastUpdateTime"] = q["text"].replace("Ship it?", "Hold it?"), soon(20)
+    reply_from(srv, "1", at=30)
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "open" and "was edited" in got["next"]
+    srv.threads.add("spaces/DM1/threads/new")
+    assert "was told" in str(call("cancel_decision", decision_id=r["id"]))  # the way out it names
+    del srv.messages["spaces/DM1/messages/r1"]
+    r = ask_dana(srv, **ASK)
+    srv.messages[decisions.get(r["id"]).message]["lastUpdateTime"] = soon(50)
+    reply_from(srv, "2", "r5", at=40)  # before the edit: to the question as it was asked
+    assert call("get_decision", decision_id=r["id"])["choice"] == "Wait"
+
+
+def test_cancelling_never_drops_a_secret_that_cannot_be_saved(srv, home):
+    (home / "gone").mkdir()
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / "gone" / ".env"), reason="deploy")
+    reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(decisions.get(r['id']).key, 'KEY', VALUE)}")
+    (home / "gone").rmdir()
+    assert "does not exist" in call("cancel_decision", decision_id=r["id"])
+    (home / "gone").mkdir()
+    assert "already answered" in call("cancel_decision", decision_id=r["id"])
+    assert VALUE in (home / "gone" / ".env").read_text()
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_a_question_chat_did_not_confirm(srv, home, monkeypatch, arrived):
+    real, ids = chat.post, []
+
+    def lost(path, call_, params, body):
+        ids.append(params["requestId"])
+        if arrived and len(ids) == 1:
+            srv.messages[real(path, call_, params, body)["name"]]["createTime"] = soon(0)
+        raise chat.ApiError(call_, "network error", "timed out")
+    monkeypatch.setattr(chat, "post", lost)
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    monkeypatch.setattr(chat, "post", real)
+    assert len(ids) == 2 and len(set(ids)) == 1  # tried again as the same message
+    assert r["status"] == "open" and ("not in the conversation" in r["next"]) != arrived
+    if arrived:
+        reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(decisions.get(r['id']).key, 'KEY', VALUE)}")
+        assert call("get_decision", decision_id=r["id"])["status"] == "answered" and VALUE in (home / ".env").read_text()
+    else:
+        assert "Cancelled" in str(call("cancel_decision", decision_id=r["id"]))
+        assert not any("withdraws" in m["text"] for m in srv.messages.values())
 
 
 def test_cancelling_keeps_an_answer_that_is_already_there(srv):

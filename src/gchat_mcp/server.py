@@ -1511,7 +1511,8 @@ def _agent_replies(thread_id: str) -> tuple[list[AgentMessage], list[str]]:
     for m in chat.messages(space, "", _thread_name(space, thread_id), 100)[0]:  # newest first
         if targets.sender_is_me(m, me):
             break
-        out.append(m)
+        if m.get("sender", {}).get("type") != "BOT":  # a Chat app is nobody's agent
+            out.append(m)
     with state.store().transact(me) as st:
         state.record(st, [AGENT_KEY + m["name"] for m in out], datetime.now(timezone.utc))
     return [_agent_message(space, m) for m in reversed(out)], []
@@ -1692,6 +1693,8 @@ async def _wait_chat(ctx: Context, d: decisions.Decision, wait_seconds: int) -> 
         except (chat.ApiError, OSError) as e:  # an error here would lose the id, and the question would be sent twice
             failed = (f"Google Chat could not be read just now ({e}). The question was sent; do not ask again: call "
                       f"get_decision('{d.id}') later. Do not assume an answer.")
+        except decisions.Unclear as e:
+            failed = f"{e} (id: {d.id}). Do not assume an answer."
         except ValueError as e:  # on this computer: the file or folder, or a conversation that is gone
             failed = f"{e} The question was sent and is not settled: do not ask again. Fix that, then call get_decision('{d.id}')."
         d, elapsed = decisions.get(d.id), anyio.current_time() - start

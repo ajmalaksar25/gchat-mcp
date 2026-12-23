@@ -135,6 +135,25 @@ def test_new_request_does_not_move_the_selection(box):
     assert box.current().id == first.id
 
 
+@pytest.mark.parametrize("keys", ["2", "ruse q"])
+def test_a_question_changed_on_screen_starts_over(box, keys):
+    def asks(*options):
+        return decisions.Decision(id="spaces/D/messages/q", kind="choice", question="Ship?", options=list(options),
+                                  asked_by="Dana · codex", created=time.time(), expires=time.time() + 600)
+    box.show_chat([asks("Yes", "No")], "")
+    press(box, "enter", *keys)
+    box.show_chat([], "could not be read")
+    box.show_chat([asks("No", "Yes")], "")
+    assert "just changed" in screen(box) and (box.option, box.typing, box.text) == (-1, "", "")
+    box.feed(["1", "enter"])  # typed before they could see it
+    box.deaf = 0
+    box.feed(["enter"])
+    assert box.sent_calls == []
+    box.feed(["1"])
+    box.feed(["enter"])
+    assert box.sent_calls == [("spaces/D/messages/q", {"choice": "No"})]
+
+
 def test_write_decline_and_escape(box):
     d = add()
     box.local = decisions.all_()
@@ -285,6 +304,16 @@ def test_page_closes_when_answered_elsewhere(page):
     decisions.answer(d, "terminal", "MySQL")
     t.join(5)
     assert not t.is_alive()
+
+
+def test_a_closing_page_shows_no_new_form(page):
+    p, _ = page(add())
+    http_(p)
+    p.closing = True
+    for got in (http_(p), http_(p, "POST", do="answer")):  # the second: nothing chosen
+        assert "This page has closed" in got[1] and "<form" not in got[1]
+    p.forms = 0
+    p.stop = 0
 
 
 def test_an_open_form_leaves_before_the_port_is_free(page):

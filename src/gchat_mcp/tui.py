@@ -90,7 +90,8 @@ class Inbox:
         self.typing = ""  # what the input line is for: answer | decline | secret
         self.text, self.status, self.sending = "", "", set()
         self.running = True
-        self.deaf = 0.0  # until when input is dropped: the rest of a paste that was refused
+        self.deaf = 0.0  # until when input is dropped: the rest of a paste that was refused, or keys for a changed request
+        self.opened: Decision | None = None  # as the person first saw it
 
     # --- data
     def rows(self, tab: int | None = None) -> list[Decision]:
@@ -105,6 +106,14 @@ class Inbox:
         if d and self.view == "list":
             self.at = d.id  # stays on this one when newer ones arrive
         return d
+
+    def show_chat(self, found: list[Decision], note: str) -> None:
+        self.chat, self.chat_note = found, note
+        d = next((d for d in found if self.opened and d.id == self.opened.id), None)
+        if self.view == "detail" and d and decisions.asks(d) != decisions.asks(self.opened):
+            # a choice made, or a text begun, for the old words must not go out for the new ones
+            self.opened, self.option, self.typing, self.text = d, -1, "", ""
+            self.status, self.deaf = "The question was just changed: read it again.", time.monotonic() + 1
 
     def sent(self, d: Decision, said: str, ok: bool) -> None:
         if ok:
@@ -166,9 +175,9 @@ class Inbox:
             i = {"up": i - 1, "k": i - 1, "down": i + 1, "j": i + 1, "home": 0, "g": 0}.get(k, len(rows) - 1)
             self.at = rows[max(0, min(i, len(rows) - 1))].id
         elif k == "enter":
-            self.at, self.view, self.option = d.id, "detail", -1  # nothing chosen: a second Enter must not answer
+            self.at, self.opened, self.view, self.option = d.id, d, "detail", -1  # nothing chosen: a second Enter must not answer
         else:
-            self.at = d.id
+            self.at, self.opened, self.option = d.id, d, -1
             self._common(k, d)
 
     def _detail(self, k: str, d: Decision) -> None:
@@ -337,9 +346,7 @@ class Worker(threading.Thread):
         except Exception as e:  # noqa: BLE001 (an outage must not end the inbox)
             return self._back(lambda e=e: setattr(self.inbox, "chat_note", f"Google Chat: {one_line(str(e))}"))
 
-        def show():
-            self.inbox.chat, self.inbox.chat_note = found, note
-        self._back(show)
+        self._back(lambda: self.inbox.show_chat(found, note))
 
     def _back(self, fn):
         self.results.put(fn)
@@ -435,8 +442,8 @@ def main() -> int:
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    # Enter with more behind it is a paste cut by the read, not a person
-                    while data[-1:] in b"\r\n" and len(data) < 1 << 20 and select.select([fd], [], [], 0.05)[0]:
+                    # Enter with more behind it is a paste cut by the read, not a person; an Esc may begin its mark
+                    while data[-1:] in b"\r\n\x1b" and len(data) < 1 << 20 and select.select([fd], [], [], 0.05)[0]:
                         if not (more := os.read(fd, 4096)):
                             break
                         data += more

@@ -70,6 +70,10 @@ class Decision:
         return self.status == OPEN or (self.status == EXPIRED and bool(self.space) and not self.at)
 
 
+class Unclear(ValueError):
+    """An answer in Chat could not be tied to this question any more. The request can still be withdrawn."""
+
+
 def is_dm(space: dict) -> bool:
     """A conversation with exactly one other person: only there is it clear who asks and who answers."""
     return space.get("spaceType") == "DIRECT_MESSAGE" and not space.get("singleUserBotDm")
@@ -388,7 +392,12 @@ def post(space: str, text: str, thread: str = "") -> dict:
     params, body = {"requestId": secrets.token_hex(16)}, {"text": text}
     if thread:
         params["messageReplyOption"], body["thread"] = "REPLY_MESSAGE_OR_FAIL", {"name": thread}
-    return chat.post(f"{space}/messages", "messages.create", params, body)
+    for last in (False, True):
+        try:
+            return chat.post(f"{space}/messages", "messages.create", params, body)
+        except chat.ApiError as e:  # it may have arrived: with the same requestId Chat does not post it twice
+            if last or e.status != "network error":
+                raise
 
 
 def send(d: Decision, space: str) -> Decision:
@@ -400,6 +409,13 @@ def send(d: Decision, space: str) -> Decision:
     save(d, private)  # first: a question whose key or record could not be stored must not go out
     try:
         posted = post(space, ask_text(d))
+    except chat.ApiError as e:
+        if isinstance(e.status, int) and e.status < 500:  # refused
+            _forget(d)
+            raise
+        d.space = space  # it may be there: keep the key, and `refresh` looks for it
+        _note(d, space=space)
+        return d
     except BaseException:
         _forget(d)
         raise
@@ -414,7 +430,26 @@ def _read_back(d: Decision) -> None:
     """Check that the question is in Chat, and note its thread, where the answer will be."""
     from . import chat
     d.thread = chat.get(d.message, "messages.get").get("thread", {}).get("name", "")
-    _write(root() / f"{d.id}.json", {**json.loads((root() / f"{d.id}.json").read_text(encoding="utf-8")), "thread": d.thread})
+    _note(d, thread=d.thread)
+
+
+def _note(d: Decision, **known) -> None:
+    p = root() / f"{d.id}.json"
+    _write(p, {**json.loads(p.read_text(encoding="utf-8")), **known})
+
+
+def _find(d: Decision) -> bool:
+    """Look for a question whose sending Chat did not confirm."""
+    from . import chat, fmt, targets
+    me, want = chat.me_id(), {**parse_ask(*agents.parse(ask_text(d))[1:]), "context": ""}
+    since = fmt.rfc3339(datetime.fromtimestamp(d.created - 300, timezone.utc))  # the clocks may differ
+    for m in chat.messages(d.space, since, cap=PER_SPACE)[0]:
+        msg = agents.parse(_text(m))
+        if msg and targets.sender_is_me(m, me) and {**parse_ask(*msg[1:]), "context": ""} == want:
+            d.message, d.thread = m["name"], m.get("thread", {}).get("name", "")
+            _note(d, message=d.message, thread=d.thread)
+            return True
+    return False
 
 
 def refresh(d: Decision) -> list[str]:
@@ -425,6 +460,12 @@ def refresh(d: Decision) -> list[str]:
         return []
     me, others, over = chat.me_id(), [], time.time() >= d.expires
     try:
+        if not d.message and not _find(d):
+            if over:
+                _expire(d)
+                return []
+            raise Unclear(f"Google Chat did not confirm the question to {d.asked_to}, and it is not in the conversation "
+                          "so far. Look again in a minute; if it is still not there, cancel this one and ask again.")
         if not d.thread:
             _read_back(d)
         # without its thread, any "1" in the conversation would look like the answer
@@ -436,12 +477,16 @@ def refresh(d: Decision) -> list[str]:
             _expire(d)
             return []
         raise ValueError(f"The conversation with {d.asked_to} cannot be read any more ({e}).") from e
-    for m in reversed(found):  # oldest first
+
+    def at(m: dict) -> float:  # an edited message counts from its edit: it may only then have become an answer
+        return max(fmt.parse_ts(t).timestamp() for t in (m["createTime"], m.get("lastUpdateTime")) if t)
+    # an answer after my question was edited may be to other words; a sealed secret names what it is for
+    edited = next((at(m) for m in found if m["name"] == d.message and m.get("lastUpdateTime") and d.kind != "secret"), None)
+    for m in sorted(found, key=at):  # the first answer wins
         if m["name"] == d.message or targets.sender_is_me(m, me) or m.get("sender", {}).get("type") == "BOT":
             continue
-        # an edited message counts from its edit: it may only then have become an answer
-        given = max(fmt.parse_ts(t).timestamp() for t in (m["createTime"], m.get("lastUpdateTime")) if t)
-        if given > d.expires:
+        given = at(m)
+        if given > d.expires or (edited and given >= edited):
             continue
         a, by = read_answer(d, _text(m)), chat.who(m.get("sender", {}))
         if a and "sealed" in a:
@@ -465,6 +510,9 @@ def refresh(d: Decision) -> list[str]:
         others.append("(a reply; open Chat to read it)" if d.kind == "secret" else clean(_text(m)).strip())
     if over:
         _expire(d)
+    elif edited:
+        raise Unclear("The question was edited in Google Chat after it was asked, so an answer there no longer counts. "
+                      "Cancel this one and ask again.")
     return others
 
 
@@ -478,12 +526,11 @@ def cancel(d: Decision) -> str:
     """Withdraw it. Returns the Chat message that tells a colleague so, if any."""
     sent = ""
     if d.space:
-        from . import chat
-        with contextlib.suppress(chat.ApiError, OSError, ValueError):
-            refresh(d)  # they may have answered already: then that counts
+        with contextlib.suppress(Unclear):
+            refresh(d)  # they may have answered already: then that counts, and it must not be lost
     if (status := get(d.id).status) != OPEN:
         raise ValueError(f"This request is already {status}.")
-    if d.space:  # first, so a failure here leaves it open and can be tried again
+    if d.message:  # first, so a failure here leaves it open and can be tried again
         sent = post(d.space, f"🤖 {d.asked_by} {WITHDRAWS}\nNo answer needed any more.", d.thread)["name"]
     end(d, CANCELLED)
     return sent
@@ -563,10 +610,15 @@ def load_incoming(message: str) -> tuple[Decision, list[dict]]:
     raise ValueError("This request is not open any more (settled, expired or changed).")
 
 
+def asks(d: Decision) -> tuple:
+    """What the person read when they decided."""
+    return d.kind, d.question, d.options, d.recommended, d.key, d.context
+
+
 def _answer_chat(d: Decision, choice: str, note: str, declined: bool, secret: str) -> str:
     text = answer_text(d, choice, note, declined, secret)
     now = load_incoming(d.id)[0]  # still open? it may have been answered from the phone meanwhile
-    if (now.kind, now.question, now.options, now.key, now.context) != (d.kind, d.question, d.options, d.key, d.context):
+    if asks(now) != asks(d):
         raise ValueError("Not sent: the request was changed after you opened it. Open it again to see what it asks now.")
     post(d.space, text, d.thread)
     return f"Sent to {d.asked_by}."
