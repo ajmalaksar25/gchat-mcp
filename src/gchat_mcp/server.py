@@ -1587,9 +1587,12 @@ class DecisionResult(BaseModel):
 
 def _decision_result(d: decisions.Decision, replies: list[str], next_: str = "") -> DecisionResult:
     if d.status == decisions.OPEN and not next_:
-        next_ = f"Not answered yet: call get_decision('{d.id}', wait_seconds=...) later. Do not assume an answer."
+        next_ = (f"Not answered yet: call get_decision('{d.id}', wait_seconds=...) later, or let a background monitor "
+                 "on `gchat-mcp watch --agents` wake you with the answer. Do not assume an answer.")
     elif d.status in (decisions.DECLINED, decisions.EXPIRED, decisions.CANCELLED):
         next_ = "This is not a yes. Do not go ahead with what you asked about."
+    if d.status != decisions.OPEN:
+        decisions.told(d)
     return DecisionResult(id=d.id, status=d.status, question=d.question, choice=d.choice, note=d.note,
                           answered_by=d.by, via=d.via, asked_to=d.asked_to, replies=replies, next=next_,
                           expires_at_local=f"{datetime.fromtimestamp(d.expires, fmt.LOCAL):%d %b %H:%M}")
@@ -1772,6 +1775,7 @@ def cancel_decision(decision_id: str) -> str:
     """Withdraw an open decision that is no longer needed. A colleague is told so in the same Chat thread."""
     d = decisions.get(decision_id)
     decisions.cancel(d)
+    decisions.told(d)
     return f"Cancelled {d.id}: {d.question}"
 
 

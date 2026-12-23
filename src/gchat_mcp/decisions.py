@@ -170,10 +170,24 @@ def stamp() -> int:
         return 0
 
 
+def told(d: Decision) -> bool:
+    """Record that an agent has heard how this ended (a tool returned it, or a watcher printed it). True for the
+    first to say so, which is how each ending is printed once, whatever number of watchers run."""
+    return _write(root() / f"{d.id}.told", "", once=True)
+
+
+def untold(settle: float = 2.0) -> tuple[list[Decision], bool]:
+    """Requests that ended and that no agent has heard about, oldest first, now marked as told; and whether one ended
+    less than `settle` seconds ago and was left for the tool that may be waiting for it."""
+    ended = [d for d in reversed(all_()) if d.status != OPEN and not (root() / f"{d.id}.told").exists()]
+    fresh = [d for d in ended if time.time() - (d.at or d.expires) < settle]
+    return [d for d in ended if d not in fresh and told(d)], bool(fresh)
+
+
 def prune() -> None:
     for d in all_():
         if time.time() > d.expires + KEEP_SECONDS:
-            for ext in (".json", ".end.json", ".key"):
+            for ext in (".json", ".end.json", ".key", ".told"):
                 (root() / f"{d.id}{ext}").unlink(missing_ok=True)
 
 

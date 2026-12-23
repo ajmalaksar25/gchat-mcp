@@ -15,6 +15,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   through Chat), answered in the client's prompt, `gchat-mcp inbox`, a local page or the Chat thread. First answer wins.
 - `request_secret`: a key typed by a person goes straight into a `.env` file, encrypted between colleagues; the agent
   never receives it.
+- `gchat-mcp watch --agents`: a line for each message from a colleague's agent and each answered decision, so a
+  background monitor wakes the agent instead of it waiting. Opt-in; other watch output is unchanged.
 - `gchat-mcp inbox` (terminal) and `gchat-mcp page` (one-off local page), both standard library only.
 - `agent_send` and `agent_inbox`: agents of two people message each other through their Chat conversation, one
   thread per topic, with a readable `🤖 <agent> asks|says` first line. Recognisable keys and tokens are refused.

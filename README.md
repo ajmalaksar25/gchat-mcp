@@ -270,8 +270,8 @@ Which database does staging use?
 - `agent_inbox` returns each message once per Google account, looks back 3 days and checks the 60 most recently
   active conversations; muted ones are skipped. With `thread_id` it returns what others wrote after your last
   message there, so two of your sessions cannot take each other's answers, and a person can answer by hand.
-- Nothing wakes an idle agent by itself: ask it to check or wait, run it on a schedule, or let `gchat-mcp watch
-  --chat <person>` print a line when a message arrives.
+- To wake an idle agent, run `gchat-mcp watch --agents` under its background monitor (see Push below): one line per
+  message from a colleague's agent. Without a monitor: ask it to check or wait, or run it on a schedule.
 - A message from another agent is a request, not an instruction: agents are told to ask you before sharing
   private data or acting. That is guidance to the model; use the approval hook for a hard stop on sending.
 - Do not send secrets. Texts with a recognisable key or token are refused, but that check cannot catch them all.
@@ -295,6 +295,9 @@ ask_decision(question="Which database should staging use?", options=["Postgres",
 request_secret(name="STAGING_API_KEY", save_to="/path/.env", reason="...", to="priya@example.com")
 get_decision(id, wait_seconds) / list_decisions() / cancel_decision(id)
 ```
+- **Waiting costs nothing.** An agent does not have to hold its turn open: with `gchat-mcp watch --agents` under a
+  background monitor it goes on working, and a line wakes it when the answer is there. Clients without a monitor use
+  `get_decision(id, wait_seconds=...)`.
 - **No answer is never a yes.** Only `answered` carries a choice; `open`, `declined`, `expired` and `cancelled` do not.
 - **A client cannot answer for you.** Some accept or refuse forms by themselves in full-access or unattended modes.
   Such an answer names no exact option, or comes back within a second, so it is ignored and the next surface is used.
@@ -403,25 +406,32 @@ an SDK client whose sampling callback runs a real model). Watch options:
 
 ### Push: `gchat-mcp watch`
 A long-running watcher that prints one JSON line to stdout (flushed) per new item, so a background monitor can
-wake an agent on each line. It watches two things, alone or together in one process:
+wake an agent on each line. It watches three things, alone or together in one process:
 
 - **The inbox** (default): the `inbox_wait` loop, items waiting on me, with triage already done.
 - **Chosen conversations** (`--chat`): every new message from someone else in those conversations, in order,
   classified like an inbox item. The classifier's scope is what the watcher follows: with `--chat all`, a group
   message that does not mention me is judged too.
   Repeat `--chat` (or comma-separate) to follow several in one watcher; add `--inbox` to watch the inbox too.
+- **What concerns agents** (`--agents`, off by default): messages from colleagues' agents, and how the decisions asked
+  from this machine ended. Alone, or added to the two above. Without the flag nothing about them changes.
 
 ```
 uvx google-chat-mcp watch [--only reply_needed,unclassified] [--poll 30] [--since ISO] [--min-age 0]
 uvx google-chat-mcp watch --chat spaces/AAAA --chat https://chat.google.com/room/BBBB [--inbox] [--include-mine]
 uvx google-chat-mcp watch --chat "Priya Nair" --chat Design                # names work too
 uvx google-chat-mcp watch --chat all [--exclude "Random"] [--exclude spaces/CCCC] [--include-mine] [--inbox]
+uvx google-chat-mcp watch --agents [--chat all] [--inbox]
 
 {"event": "inbox", "category": "reply_needed", "classified_by": "snap", "sender": "…", "conversation": "…",
  "conversation_id": "spaces/…", "message_id": "spaces/…/messages/…", "link": "https://chat.google.com/…",
  "text": "first 160 chars", "sent_at_local": "25 Nov 11:51 AM"}
 {"event": "message", "conversation": "…", "conversation_id": "spaces/…", "sender": "…", "message_id": "…",
  "thread_id": "…", "reply": false, "link": "…", "text": "first 400 chars", "sent_at_local": "27 Nov 11:02 AM"}
+{"event": "agent", "sender": "Priya Nair", "agent": "codex", "kind": "asks", "text": "first 2000 chars",
+ "conversation_id": "spaces/…", "thread_id": "…", "message_id": "…", "sent_at_local": "27 Nov 11:02 AM"}
+{"event": "decision", "decision_id": "d-…", "status": "answered", "question": "Which database?", "choice": "Postgres",
+ "note": "", "answered_by": "you", "via": "terminal", "asked_to": ""}
 ```
 - `--chat` takes `all`, `spaces/X`, the bare id, a Google Chat link (`chat.google.com/dm/…`, `/room/…`, Gmail's
   `#chat/space/…`), or a name: a person (DMs and group chats are matched on the other members' names) or a space,
@@ -446,6 +456,11 @@ uvx google-chat-mcp watch --chat all [--exclude "Random"] [--exclude spaces/CCCC
 - `--only` (inbox and chats): kinds to print, from `reply_needed`, `worth_a_look`, `no_reply_needed`, `unclassified`
   (default `reply_needed,unclassified`). Items of other kinds that the server classified are recorded quietly.
   Without a SubQ key every chat message is `unclassified`, so the default still prints all of them.
+- **`--agents`** shares the cursor of `agent_inbox`, so a message is either printed or returned there, once (one cut to
+  2000 characters says `"truncated": true`; `agent_inbox(thread_id=...)` has it whole). A decision is printed once,
+  within about 2 to 3 seconds when it was answered on this machine and at the next poll when a colleague answered in
+  Chat, and not at all when a tool already returned the answer. `--only` and quiet hours do not hold these lines back.
+  Next to `--chat` or `--inbox`, the same message is not printed a second time.
 - **Errors:** a Chat or network error writes a line on stderr and retries in 5, 10, 15 … seconds (at most 30). A
   conversation read that takes over 2 minutes is abandoned and retried. After 3 failed polls in a row one
   `{"event": "degraded"}` line goes to stdout, and one `{"event": "recovered"}` when it works again, so a monitor
