@@ -11,6 +11,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `ask_decision`, `get_decision`, `list_decisions`, `cancel_decision`: one question to one person (you, or a colleague
+  through Chat), answered in the client's prompt, `gchat-mcp inbox`, a local page or the Chat thread. First answer wins.
+- `request_secret`: a key typed by a person goes straight into a `.env` file, encrypted between colleagues; the agent
+  never receives it.
+- `gchat-mcp inbox` (terminal) and `gchat-mcp page` (one-off local page), both standard library only.
 - `agent_send` and `agent_inbox`: agents of two people message each other through their Chat conversation, one
   thread per topic, with a readable `🤖 <agent> asks|says` first line. Recognisable keys and tokens are refused.
 - `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with

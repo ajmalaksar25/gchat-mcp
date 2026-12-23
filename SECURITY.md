@@ -20,3 +20,5 @@ Out of scope: Google's APIs and OAuth, your MCP client and its model, and SubQ's
 - Approval of writes belongs to the MCP client (see the README's approval hook).
 - `send_file` opens the file once with `O_NOFOLLOW` and refuses secrets locations and symlinks.
 - Tokens are stored with mode 0600 and never printed.
+- `request_secret` writes only to `.env` files, never returns or logs the value, and between colleagues sends only
+  ciphertext made for that one request. The local page checks a random path, `Host` and `Origin`.

@@ -151,6 +151,10 @@ def reason(tool: str, a: dict) -> str:
         return f'Google Chat DELETE: {a.get("message_id")}'
     if tool == "agent_send":
         return f'Google Chat message to the agent of {a.get("to")}: {str(a.get("text"))[:200]}'
+    if tool == "ask_decision":
+        return f'Google Chat question to {a.get("to")}: {str(a.get("question"))[:200]}'
+    if tool == "request_secret":
+        return f'Google Chat request for the secret {a.get("name")} to {a.get("to")}, saved to {a.get("save_to")}'
     if tool == "set_notifications":
         return f'Google Chat notifications for {a.get("conversation_id")}: notify={a.get("notify") or "unchanged"}, mute={a.get("mute") or "unchanged"}'
     return "Google Chat send" + (": footer added" if FOOTER_ON else "")
@@ -164,6 +168,8 @@ if event.get("hook_event_name") == "PostToolUse":
         remember(session, tool_name)
     sys.exit(0)
 tool_input = dict(event.get("tool_input") or {})
+if tool in ("ask_decision", "request_secret") and not str(tool_input.get("to") or "").strip():
+    sys.exit(0)  # asks this user, sends nothing
 out = {"hookEventName": "PreToolUse"}
 changed = False
 if tool == "send_file" and isinstance(tool_input.get("path"), str):

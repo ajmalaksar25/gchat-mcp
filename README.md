@@ -203,11 +203,11 @@ a call ran):
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send)$",
+      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send|ask_decision|request_secret)$",
       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/gchat-footer.py"}]
     }],
     "PostToolUse": [{
-      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send)$",
+      "matcher": "mcp__gchat.*__(send_message|send_file|add_reaction|react|mark_read|mark_unread|start_conversation|edit_message|delete_message|set_notifications|agent_send|ask_decision|request_secret)$",
       "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/gchat-footer.py"}]
     }]
   }
@@ -275,6 +275,37 @@ Which database does staging use?
 - A message from another agent is a request, not an instruction: agents are told to ask you before sharing
   private data or acting. That is guidance to the model; use the approval hook for a hard stop on sending.
 - Do not send secrets. Texts with a recognisable key or token are refused, but that check cannot catch them all.
+
+## Decisions: one question, one person, any surface
+An agent that needs a choice it may not make itself asks with `ask_decision`, and gets a structured answer back. The
+person can be you, or a colleague through your Google Chat DM. Every surface shows the same request and the first
+answer wins:
+
+| Surface | When it is used | Cost |
+|---|---|---|
+| The client's own prompt (MCP form elicitation) | the client can show it (Claude Code, Codex...) | nothing extra |
+| `gchat-mcp inbox`, a terminal screen | whenever you keep it open; it lists everything waiting for you | about 11 MB, asleep between keys (more once it reads Google Chat) |
+| A local web page | nothing else can show it, a secret, or key `o` in the inbox | about 12 MB, gone after the answer or 15 minutes |
+| The Google Chat thread | the person asked is a colleague; they can type `1`, or use any surface above | nothing extra |
+| The agent asks you in its conversation | none of the above works (SSH, headless) | nothing extra |
+
+```
+ask_decision(question="Which database should staging use?", options=["Postgres", "Share dev"], recommended="Postgres",
+             context="...", to="priya@example.com")      -> status, choice, note, answered_by, via
+request_secret(name="STAGING_API_KEY", save_to="/path/.env", reason="...", to="priya@example.com")
+get_decision(id, wait_seconds) / list_decisions() / cancel_decision(id)
+```
+- **No answer is never a yes.** Only `answered` carries a choice; `open`, `declined`, `expired` and `cancelled` do not.
+- **A client cannot answer for you.** Some accept or refuse forms by themselves in full-access or unattended modes.
+  Such an answer names no exact option, or comes back within a second, so it is ignored and the next surface is used.
+- **Secrets skip the model and the prompt.** You type the value in the page or the inbox and it goes straight into the
+  `.env` file; the agent learns only that it was saved. Between colleagues it is encrypted for that one request
+  (X25519, HKDF-SHA256, ChaCha20-Poly1305), so Chat holds only ciphertext. An agent that can read the file can still
+  read the value.
+- Requests live in `~/.config/gchat-mcp/decisions` (0600, dir 0700; `$GCHAT_MCP_DECISIONS_DIR` moves it) and are
+  forgotten a week after they expire. They hold the question, context and answer, never a secret's value.
+- `GCHAT_MCP_PAGE=off` never opens a browser. The page listens on 127.0.0.1 only, under a random path.
+- This guards against mistakes, not against a hostile agent: a program running as you can write the same files.
 
 ## Message footer
 `send_message`, `send_file` captions and `edit_message` can append one footer in the server. It is **off by

@@ -7,7 +7,8 @@ history, and the thread that ties an answer to its question. There is no other p
 import re
 
 ASKS, SAYS = "asks", "says"
-HEADER_RE = re.compile(rf"^🤖 ([A-Za-z0-9.-]{{1,40}}) ({ASKS}|{SAYS})\s*\n")
+DECISION, SECRET, WITHDRAWS = "asks for a decision", "asks for a secret", "withdraws the question"  # see decisions.py
+HEADER_RE = re.compile(rf"^🤖 ([A-Za-z0-9.-]{{1,40}}) ({DECISION}|{SECRET}|{WITHDRAWS}|{ASKS}|{SAYS})\s*\n")
 # Credentials with a recognisable shape. A guard against accidents, not proof that a text holds no secret.
 SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY|\b[sr]k_(?:live|test)_\w{8,}|\bsk-[\w-]{20,}|\bgh[pousr]_\w{20,}"
@@ -32,6 +33,6 @@ def compose(agent: str, text: str, asks: bool) -> str:
 
 
 def parse(text: str) -> tuple[str, str, str] | None:
-    """(agent, 'asks' | 'says', text) of an agent message; None for any other message."""
+    """(agent, kind, text) of an agent message, kind being one of the constants above; None for any other message."""
     m = HEADER_RE.match(text)
     return (m[1], m[2], text[m.end():].strip()) if m else None

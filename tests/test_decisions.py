@@ -1,0 +1,367 @@
+"""Decisions: the store, the Chat format, secrets, and the MCP tools with a client that can (or cannot) prompt."""
+# ruff: noqa: F811  # imported pytest fixtures are used by parameter name
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import types
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from gchat_mcp import agents, chat, decisions, secretfile, server
+from tests.test_triage import put, srv  # noqa: F401 (srv is a fixture)
+from tests.transport import ME
+
+VALUE = "s3cret value$1"
+
+
+@pytest.fixture(autouse=True)
+def home(monkeypatch, tmp_path):
+    monkeypatch.setenv("GCHAT_MCP_DECISIONS_DIR", str(tmp_path / "decisions"))
+    monkeypatch.setenv("GCHAT_MCP_PAGE", "off")
+    return tmp_path
+
+
+def ask(**k):
+    k = {"question": "Which database?", "options": ["Postgres", "MySQL"], "asked_by": "codex", **k}
+    return decisions.new(**k)
+
+
+def call(tool, elicit=None, **args):
+    async def go():
+        async with create_connected_server_and_client_session(
+                server.mcp._mcp_server, client_info=types.Implementation(name="codex", version="1"),
+                elicitation_callback=elicit) as c:
+            return await c.call_tool(tool, args)
+    r = anyio.run(go)
+    return r.content[0].text if r.isError else r.structuredContent or r.content[0].text
+
+
+def answers(action, content=None, delay=0.0, seen=None):
+    async def cb(context, params):
+        if seen is not None:
+            seen.append(params)
+        await anyio.sleep(delay)
+        return types.ElicitResult(action=action, content=content)
+    return cb
+
+
+ASK = {"question": "Ship it?", "options": ["Approve", "Wait"]}
+
+
+# --- store
+def test_first_answer_wins_and_files_are_private(home):
+    d = decisions.save(ask())
+    assert decisions.answer(d, "terminal", "MySQL", "cheaper") == "Answered: MySQL"
+    with pytest.raises(ValueError, match="already answered"):
+        decisions.answer(d, "page", "Postgres")
+    got = decisions.get(d.id)
+    assert (got.status, got.choice, got.note, got.via, got.by) == ("answered", "MySQL", "cheaper", "terminal", "you")
+    assert {stat.S_IMODE(p.stat().st_mode) for p in decisions.root().iterdir()} == {0o600}
+    assert stat.S_IMODE(decisions.root().stat().st_mode) == 0o700
+
+
+def test_expired_is_not_an_answer_and_old_ones_are_forgotten():
+    d = ask()
+    d.expires = time.time() - 1
+    decisions.save(d)
+    assert decisions.get(d.id).status == "expired"
+    with pytest.raises(ValueError, match="already expired"):
+        decisions.answer(d, "page", "Postgres")
+    old = ask()
+    old.expires = time.time() - decisions.KEEP_SECONDS - 1
+    decisions.save(old)
+    decisions.save(ask())
+    assert old.id not in [x.id for x in decisions.all_()]
+
+
+@pytest.mark.parametrize("bad, says", [
+    ({"question": " "}, "question"), ({"options": ["one"]}, "2 to 9"), ({"options": ["a", "A"]}, "different"),
+    ({"recommended": "Oracle"}, "recommended"), ({"context": "x" * 9000}, "context"),
+])
+def test_unclear_requests_are_refused(bad, says):
+    with pytest.raises(ValueError, match=says):
+        ask(**bad)
+
+
+def test_ids_cannot_leave_the_folder():
+    with pytest.raises(ValueError):
+        decisions.get("../state/x")
+
+
+# --- Chat format
+def test_ask_is_readable_and_round_trips():
+    d = ask(recommended="Postgres", context="Staging only.\n\nSee docs/db.md")
+    text = decisions.ask_text(d)
+    assert text == ("🤖 codex asks for a decision\nWhich database?\n\nStaging only.\n\nSee docs/db.md\n\n"
+                    "[1] Postgres (recommended)\n[2] MySQL")
+    agent, kind, rest = agents.parse(text)
+    got = decisions.parse_ask(kind, rest)
+    assert got == {"kind": "choice", "options": ["Postgres", "MySQL"], "recommended": "Postgres",
+                   "question": "Which database?", "context": "Staging only.\n\nSee docs/db.md"}
+
+
+@pytest.mark.parametrize("text, want", [
+    ("2", ("MySQL", "", "chat")), ("[2]", ("MySQL", "", "chat")), ("mysql", ("MySQL", "", "chat")),
+    ("2. MySQL\nbut only for now", ("MySQL", "but only for now", "chat")),
+    ("✅ Decision: [1] Postgres\nas agreed", ("Postgres", "as agreed", "chat")),
+    ("🤖 claude-code says\n1", ("Postgres", "", "agent")), ("✅ Answer\nneither, use SQLite", ("", "neither, use SQLite", "chat")),
+    ("let me check", None), ("3", None), ("2 days please", None), ("🤖 claude-code asks\n1", None),
+])
+def test_which_replies_settle_a_choice(text, want):
+    a = decisions.read_answer(ask(), text)
+    assert (a and (a.get("choice", ""), a["note"], a["via"])) == want
+
+
+def test_text_from_others_cannot_draw_on_the_screen():
+    got = decisions.parse_ask(agents.DECISION, "Pick\x1b[2J\u202e\n\x1b]0;x\x07why\n[1] a\x1b[A\n[2] b")
+    assert "\x1b" not in json.dumps(got, ensure_ascii=False) and "\u202e" not in got["question"]
+
+
+# --- secrets
+def test_env_file_keeps_other_lines_and_mode(home):
+    f = home / ".env"
+    f.write_text("A=1\nexport KEY=old\n# end")
+    f.chmod(0o640)
+    secretfile.write(str(f), "KEY", VALUE + "\n")
+    secretfile.write(str(f), "NEW", "plain-1")
+    assert f.read_text() == f"A=1\nexport KEY='{VALUE}'\n# end\nNEW=plain-1\n"
+    assert stat.S_IMODE(f.stat().st_mode) == 0o640
+    fresh = home / ".env.local"
+    secretfile.write(str(fresh), "KEY", "it's $5")
+    assert fresh.read_text() == 'KEY="it\'s \\$5"\n' and stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+
+def test_where_secrets_may_not_go(home):
+    (home / "real").write_text("")
+    (home / ".env.link").symlink_to(home / "real")
+    for path, says in ((".env", "full path"), (str(home / "notes.txt"), ".env file"), (str(home / "no" / ".env"), "exist"),
+                       (str(home / ".env.link"), "regular")):
+        with pytest.raises(ValueError, match=says):
+            secretfile.target(path)
+    with pytest.raises(ValueError, match="one line"):
+        secretfile.write(str(home / ".env"), "K", "a\nb")
+
+
+def test_warns_when_git_would_commit_the_file(home):
+    subprocess.run(["git", "init", "-q", str(home)], check=True)
+    assert "not ignored by git" in secretfile.write(str(home / ".env"), "K", "v")
+    (home / ".gitignore").write_text(".env\n")
+    assert secretfile.write(str(home / ".env"), "K", "v") == ""
+
+
+def test_sealed_value_opens_only_for_its_request_and_name():
+    private, public = secretfile.new_key()
+    sealed = secretfile.seal(public, "KEY", VALUE)
+    assert VALUE not in sealed and secretfile.unseal(private, "KEY", sealed) == VALUE
+    for args in ((secretfile.new_key()[0], "KEY", sealed), (private, "OTHER", sealed), (private, "KEY", sealed[:-8] + "AAAAAAA="),
+                 (private, "KEY", "not base64"), (private, "KEY", "")):
+        with pytest.raises(ValueError):
+            secretfile.unseal(*args)
+
+
+# --- asking my user through the client
+def test_prompt_answer_comes_back(monkeypatch):
+    seen = []
+    r = call("ask_decision", answers("accept", {"answer": "1. Approve"}, seen=seen), **ASK, wait_seconds=5)
+    assert (r["status"], r["choice"], r["via"]) == ("answered", "Approve", "prompt")
+    field = seen[0].requestedSchema["properties"]["answer"]
+    assert field["enum"] == ["1. Approve", "2. Wait"] and "default" not in field
+    assert seen[0].requestedSchema["required"] == ["answer"]
+
+
+@pytest.mark.parametrize("cb", [
+    answers("accept", {}), answers("accept", {"answer": "Approve"}), answers("accept", None),  # accepted by a client, not a person
+    answers("cancel"), answers("decline"),  # a client that cannot show forms refuses at once
+    None,  # no elicitation at all
+])
+def test_a_client_can_never_answer_for_the_person(cb):
+    r = call("ask_decision", cb, **ASK, wait_seconds=5)
+    assert r["status"] == "open" and r["choice"] == "" and "Ask your user in this conversation" in r["next"]
+
+
+def test_a_person_declining_the_prompt_counts(monkeypatch):
+    monkeypatch.setattr(server, "REFLEX", 0.05)
+    r = call("ask_decision", answers("decline", delay=0.2), **ASK, wait_seconds=5)
+    assert r["status"] == "declined" and "not a yes" in r["next"]
+
+
+def test_a_prompt_on_screen_outlasts_the_wait():
+    r = call("ask_decision", answers("accept", {"answer": "2. Wait"}, delay=2.5), **ASK, wait_seconds=1)
+    assert (r["status"], r["choice"], r["via"]) == ("answered", "Wait", "prompt")
+
+
+def test_page_opens_only_when_nothing_else_can_show_it(monkeypatch):
+    opened = []
+    monkeypatch.setattr(decisions, "open_page", lambda d: opened.append(d.id) or True)
+    call("ask_decision", answers("accept", {"answer": "2. Wait"}), **ASK, wait_seconds=5)
+    with decisions.inbox_open():
+        call("ask_decision", None, **ASK, wait_seconds=1)
+    assert opened == []
+    r = call("ask_decision", answers("cancel"), **ASK, wait_seconds=1)
+    assert opened == [r["id"]] and r["status"] == "open"
+
+
+def test_answer_from_another_surface_ends_the_wait(monkeypatch):
+    async def elsewhere(context, params):
+        d = next(x for x in decisions.all_() if x.status == "open")
+        decisions.answer(d, "terminal", "Wait")
+        await anyio.sleep(2)  # the prompt is still on screen
+        return types.ElicitResult(action="accept", content={"answer": "1. Approve"})
+    start = time.monotonic()
+    r = call("ask_decision", elsewhere, **ASK, wait_seconds=30)
+    assert (r["choice"], r["via"]) == ("Wait", "terminal") and time.monotonic() - start < 10
+    assert call("get_decision", decision_id=r["id"])["choice"] == "Wait"
+    assert call("list_decisions")["decisions"] == []
+    assert len(call("list_decisions", include_settled=True)["decisions"]) == 1
+
+
+def test_a_secret_is_never_asked_in_a_prompt_and_never_returned(home):
+    seen = []
+    f = home / ".env"
+    r = call("request_secret", answers("accept", {"answer": "x"}, seen=seen), name="KEY", save_to=str(f), reason="deploy",
+             wait_seconds=1)
+    assert seen == [] and r["status"] == "open" and "gchat-mcp inbox" in r["next"]
+    decisions.answer(decisions.get(r["id"]), "terminal", secret=VALUE)
+    r = call("get_decision", decision_id=r["id"])
+    assert r["status"] == "answered" and VALUE not in json.dumps(r) and VALUE in f.read_text()
+    assert not any(VALUE in p.read_text() for p in decisions.root().iterdir())
+
+
+# --- asking a colleague
+def soon(seconds=60):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+def reply_from(srv, text, mid="r1", sender="222", at=60):
+    put(srv, "DM1", mid, soon(at), sender, text, "new")
+
+
+def ask_dana(srv, tool="ask_decision", **k):
+    srv.dms = {"users/dana@x.com": "spaces/DM1"}
+    return call(tool, to="dana@x.com", wait_seconds=0, **k)
+
+
+def test_colleague_answers_by_hand(srv):
+    r = ask_dana(srv, **ASK)
+    assert r["status"] == "open" and r["asked_to"]
+    reply_from(srv, "let me check", "r0", at=30)
+    assert call("get_decision", decision_id=r["id"])["replies"] == ["let me check"]
+    reply_from(srv, "2\nnot on a Friday")
+    r = call("get_decision", decision_id=r["id"])
+    assert (r["status"], r["choice"], r["note"], r["answered_by"], r["via"]) == (
+        "answered", "Wait", "not on a Friday", "Dana", "chat")
+
+
+def test_secret_from_a_colleague_arrives_encrypted(srv, home):
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    d = decisions.get(r["id"])
+    asked = srv.messages[d.message]["text"]
+    reply_from(srv, "sure: hunter2-plain", "r0", at=10)
+    reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(secretfile.new_key()[1], 'KEY', 'forged')}", "r2", at=20)
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "open" and "hunter2" not in json.dumps(got)
+    theirs = decisions.Decision(id="spaces/DM1/messages/q", **decisions.parse_ask(*agents.parse(asked)[1:]))
+    sealed = decisions.answer_text(theirs, "", "", False, VALUE)
+    assert VALUE not in sealed
+    reply_from(srv, sealed, "r3", at=40)
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "answered" and VALUE not in json.dumps(got) and VALUE in (home / ".env").read_text()
+    assert not (decisions.root() / f"{r['id']}.key").exists()
+
+
+def test_refusals_send_nothing(srv, home):
+    assert "email" in call("request_secret", name="KEY", save_to=str(home / ".env"), reason="x", to="spaces/DM1")
+    assert "key or token" in ask_dana(srv, question="Use sk_" + "live_abcdefgh123456?", options=["y", "n"])
+    assert [x for x in srv.log if x[0] == "POST"] == []
+
+
+def test_withdrawing_tells_the_colleague(srv):
+    r = ask_dana(srv, **ASK)
+    assert "404" in call("cancel_decision", decision_id=r["id"])  # Chat refused: still open, can be tried again
+    assert call("get_decision", decision_id=r["id"])["status"] == "open"
+    srv.threads.add("spaces/DM1/threads/new")
+    call("cancel_decision", decision_id=r["id"])
+    assert [m["text"] for m in srv.messages.values()][-1].startswith("🤖 codex withdraws the question")
+    assert call("get_decision", decision_id=r["id"])["status"] == "cancelled"
+
+
+# --- being asked by a colleague
+QUESTION = "🤖 codex asks for a decision\nWhich database?\n\n[1] Postgres\n[2] MySQL"
+
+
+@pytest.fixture
+def asked(srv):
+    put(srv, "DM1", "q1", soon(-600), "222", QUESTION, "Q")
+    srv.threads.add("spaces/DM1/threads/Q")
+    srv.spaces[0]["lastActiveTime"] = soon(-600)
+    chat._people.clear()
+    return srv
+
+
+def test_incoming_request_is_listed_answered_once_and_gone(asked):
+    [d] = decisions.Incoming().scan()
+    assert (d.asked_by, d.question, d.options, d.kind) == ("Dana · codex", "Which database?", ["Postgres", "MySQL"], "choice")
+    assert decisions.answer(d, "terminal", "MySQL") == "Sent to Dana · codex."
+    _, _, params, body, _ = [x for x in asked.log if x[0] == "POST"][0]
+    assert body == {"text": "✅ Decision: [2] MySQL", "thread": {"name": "spaces/DM1/threads/Q"}}
+    assert params["messageReplyOption"] == "REPLY_MESSAGE_OR_FAIL"
+    next(m for m in asked.messages.values() if m["text"].startswith("✅"))["createTime"] = soon(-10)
+    assert decisions.Incoming().scan() == []
+    with pytest.raises(ValueError, match="already settled"):
+        decisions.answer(d, "page", "Postgres")
+
+
+@pytest.mark.parametrize("sender, text, left", [
+    (ME, "let me check", 1), (ME, "1", 0), ("222", "🤖 codex withdraws the question\nx", 0),
+    ("333", "🤖 codex withdraws the question\nx", 1),
+])
+def test_what_closes_an_incoming_request(asked, sender, text, left):
+    put(asked, "DM1", "q2", soon(-300), sender, text, "Q")
+    assert len(decisions.Incoming().scan()) == left
+
+
+def test_muted_conversations_stay_quiet_and_quiet_ones_are_not_read_again(asked):
+    look = decisions.Incoming()
+    look.scan()
+    before = len(asked.log)
+    assert len(look.scan()) == 1
+    assert not [x for x in asked.log[before:] if x[1].endswith("/messages")]
+    server.inbox_settings(mute=["DM1"])
+    assert look.scan() == []
+
+
+def test_a_key_typed_into_a_chat_answer_is_refused(asked):
+    [d] = decisions.Incoming().scan()
+    with pytest.raises(ValueError, match="key or token"):
+        decisions.answer(d, "terminal", note="use sk_" + "live_abcdefgh123456")
+    assert [x for x in asked.log if x[0] == "POST"] == []
+
+
+# --- approval hook and start-up cost
+def hook(tool, **tool_input):
+    r = subprocess.run([sys.executable, "hooks/gchat-footer.py"], capture_output=True, text=True, check=True,
+                       cwd=Path(__file__).parents[1], env={**os.environ, "GCHAT_MCP_HOOK_ASK": "always"},
+                       input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": f"mcp__gchat__{tool}",
+                                         "tool_input": tool_input, "session_id": "s"}))
+    return r.stdout
+
+
+def test_hook_asks_only_when_a_colleague_is_contacted():
+    assert hook("ask_decision", question="Ship?") == ""
+    assert "question to dana@x.com: Ship?" in hook("ask_decision", question="Ship?", to="dana@x.com")
+    assert "secret KEY to dana@x.com" in hook("request_secret", name="KEY", to="dana@x.com", save_to="/p/.env")
+
+
+def test_inbox_and_page_start_without_the_server_or_google():
+    code = ("import sys, gchat_mcp.cli, gchat_mcp.tui, gchat_mcp.page\n"
+            "print([m for m in ('mcp', 'google', 'requests', 'pydantic', 'cryptography') if m in sys.modules])")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                       env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")})
+    assert r.stdout.strip() == "[]"
