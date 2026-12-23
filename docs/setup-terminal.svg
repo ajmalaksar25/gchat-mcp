@@ -5,7 +5,7 @@
 <path d="M0 14a14 14 0 0 1 14-14h1172a14 14 0 0 1 14 14v26H0z" fill="#161b22"/>
 <circle cx="24" cy="20" r="6" fill="#30363d"/><circle cx="44" cy="20" r="6" fill="#30363d"/><circle cx="64" cy="20" r="6" fill="#30363d"/>
 <text x="600" y="25" text-anchor="middle" class="m" fill="#8b949e" font-size="13">Terminal · example output, made-up email</text>
-<text x="28" y="78" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">$ uvx --python 3.13 google-chat-mcp setup</text>
+<text x="28" y="78" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">$ gchat-mcp setup</text>
 <text x="28" y="126" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">Step 5 of 5: Create and download the key file (OAuth client)</text>
 <text x="28" y="150" class="m" fill="#c9d1d9" xml:space="preserve">  What: This small file tells Google which program asks for your sign-in. It stays on your computer.</text>
 <text x="28" y="174" class="m" fill="#c9d1d9" xml:space="preserve">  Open: https://console.cloud.google.com/auth/clients</text>
@@ -20,5 +20,5 @@
 <text x="28" y="462" class="m" fill="#7ee2a8" font-weight="600" xml:space="preserve">Ready: signed in as you@yourcompany.com; 37 conversations found.</text>
 <text x="28" y="510" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">Last step: add the server to your AI assistant.</text>
 <text x="28" y="534" class="m" fill="#c9d1d9" xml:space="preserve">Claude Code (run in a terminal):</text>
-<text x="28" y="558" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">  claude mcp add -s user gchat -- uvx --python 3.13 google-chat-mcp</text>
+<text x="28" y="558" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">  claude mcp add -s user gchat -- gchat-mcp</text>
 </svg>

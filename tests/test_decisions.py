@@ -98,13 +98,21 @@ def test_ids_cannot_leave_the_folder():
 # --- Chat format
 def test_ask_is_readable_and_round_trips():
     d = ask(recommended="Postgres", context="Staging only.\n\nSee docs/db.md")
+    d.expires = 1_800_000_000
     text = decisions.ask_text(d)
     assert text == ("🤖 codex asks for a decision\nWhich database?\n\nStaging only.\n\nSee docs/db.md\n\n"
+                    "Reply in this thread with a number. Open until 2027-01-15 08:00 UTC.\n"
                     "[1] Postgres (recommended)\n[2] MySQL")
     agent, kind, rest = agents.parse(text)
     got = decisions.parse_ask(kind, rest)
     assert got == {"kind": "choice", "options": ["Postgres", "MySQL"], "recommended": "Postgres",
-                   "question": "Which database?", "context": "Staging only.\n\nSee docs/db.md"}
+                   "question": "Which database?", "context": "Staging only.\n\nSee docs/db.md", "expires": 1_800_000_000}
+    for kind_, k in ((agents.ASKS, {"options": []}), (agents.SECRET, {"question": "KEY", "options": [], "secret": True,
+                                                                     "save_to": "/tmp/.env", "context": "deploy"})):
+        d = ask(**k)
+        d.key, d.expires = "ab" * 32, 1_800_000_000
+        got = decisions.parse_ask(kind_ if d.kind == "secret" else agents.DECISION, agents.parse(decisions.ask_text(d))[2])
+        assert (got["kind"], got["expires"], got["context"]) == (d.kind, d.expires, d.context)
 
 
 @pytest.mark.parametrize("text, want", [
@@ -124,6 +132,12 @@ def test_text_from_others_cannot_draw_on_the_screen():
     assert "\x1b" not in json.dumps(got, ensure_ascii=False) and "\u202e" not in got["question"]
 
 
+def test_a_number_that_fits_two_options_settles_nothing():
+    d = ask(options=["3", "2", "1"])
+    assert decisions.read_answer(d, "1") is None and decisions.read_answer(d, "2")["choice"] == "2"
+    assert decisions.read_answer(d, decisions.answer_text(d, "1", "", False, ""))["choice"] == "1"
+
+
 # --- secrets
 def test_env_file_keeps_other_lines_and_mode(home):
     f = home / ".env"
@@ -138,15 +152,28 @@ def test_env_file_keeps_other_lines_and_mode(home):
     assert fresh.read_text() == 'KEY="it\'s \\$5"\n' and stat.S_IMODE(fresh.stat().st_mode) == 0o600
 
 
+def test_env_file_line_endings_and_warnings(home, monkeypatch):
+    monkeypatch.setattr(secretfile, "is_wsl", lambda: False)
+    f = home / ".env"
+    f.write_bytes(b"A=1\r\nKEY=old\r\n")
+    f.chmod(0o644)
+    assert "chmod 600" in secretfile.write(str(f), "KEY", "new")
+    f.chmod(0o600)
+    assert secretfile.write(str(f), "B", "2") == ""
+    assert f.read_bytes() == b"A=1\r\nKEY=new\r\nB=2\r\n"
+
+
 def test_where_secrets_may_not_go(home):
     (home / "real").write_text("")
     (home / ".env.link").symlink_to(home / "real")
     for path, says in ((".env", "full path"), (str(home / "notes.txt"), ".env file"), (str(home / "no" / ".env"), "exist"),
-                       (str(home / ".env.link"), "regular")):
+                       (str(home / ".env.link"), "regular"), (str(home / ".env.example"), "shared")):
         with pytest.raises(ValueError, match=says):
             secretfile.target(path)
     with pytest.raises(ValueError, match="one line"):
         secretfile.write(str(home / ".env"), "K", "a\nb")
+    with pytest.raises(ValueError, match="several lines"):  # as a browser's password field leaves it
+        secretfile.write(str(home / ".env"), "K", "-----BEGIN PRIVATE KEY-----MIIabc-----END PRIVATE KEY-----")
 
 
 def test_warns_when_git_would_commit_the_file(home):
@@ -166,10 +193,46 @@ def test_sealed_value_opens_only_for_its_request_and_name():
             secretfile.unseal(*args)
 
 
+def test_a_cancelled_request_never_changes_the_file(home):
+    d = decisions.save(decisions.new("KEY", secret=True, save_to=str(home / ".env")))
+    decisions.cancel(d)
+    with pytest.raises(ValueError, match="already cancelled"):
+        decisions.answer(d, "terminal", secret=VALUE)
+    assert not (home / ".env").exists()
+
+
+def test_a_file_that_cannot_be_written_leaves_the_request_open(home):
+    d = decisions.save(decisions.new("KEY", secret=True, save_to=str(home / ".env")))
+    with pytest.raises(ValueError, match="one line"):
+        decisions.answer(d, "terminal", secret="a\nb")
+    assert decisions.get(d.id).status == "open"
+
+
+def test_the_reason_cannot_bring_its_own_key():
+    evil = "key:" + "ab" * 32
+    with pytest.raises(ValueError, match="key"):
+        decisions.new("KEY", context=f"deploy\n{evil}", secret=True, save_to="/tmp/.env")
+    assert decisions.parse_ask(agents.SECRET, f"KEY\n{evil}\nx\nkey:{'cd' * 32}")["kind"] == "text"
+
+
+def test_an_old_value_over_several_lines_is_left_alone(home):
+    f = home / ".env"
+    f.write_text('KEY="old\nmore"\nA=1\n')
+    with pytest.raises(ValueError, match="several lines"):
+        decisions.new("KEY", secret=True, save_to=str(f))
+    with pytest.raises(ValueError, match="several lines"):
+        secretfile.write(str(f), "KEY", "new")
+    assert f.read_text() == 'KEY="old\nmore"\nA=1\n'
+    f.write_text('KEY="old \\" one"  # note\n')
+    assert "check that your app loads it" in secretfile.write(str(f), "KEY", "ends\\")
+    assert f.read_text() == "KEY='ends\\'\n"
+
+
 # --- asking my user through the client
 def test_prompt_answer_comes_back(monkeypatch):
     seen = []
-    r = call("ask_decision", answers("accept", {"answer": "1. Approve"}, seen=seen), **ASK, wait_seconds=5)
+    monkeypatch.setattr(server, "REFLEX", 0.05)
+    r = call("ask_decision", answers("accept", {"answer": "1. Approve"}, delay=0.2, seen=seen), **ASK, wait_seconds=5)
     assert (r["status"], r["choice"], r["via"]) == ("answered", "Approve", "prompt")
     field = seen[0].requestedSchema["properties"]["answer"]
     assert field["enum"] == ["1. Approve", "2. Wait"] and "default" not in field
@@ -178,6 +241,7 @@ def test_prompt_answer_comes_back(monkeypatch):
 
 @pytest.mark.parametrize("cb", [
     answers("accept", {}), answers("accept", {"answer": "Approve"}), answers("accept", None),  # accepted by a client, not a person
+    answers("accept", {"answer": "1. Approve"}),  # a real option, but faster than anyone reads
     answers("cancel"), answers("decline"),  # a client that cannot show forms refuses at once
     None,  # no elicitation at all
 ])
@@ -200,12 +264,25 @@ def test_a_prompt_on_screen_outlasts_the_wait():
 def test_page_opens_only_when_nothing_else_can_show_it(monkeypatch):
     opened = []
     monkeypatch.setattr(decisions, "open_page", lambda d: opened.append(d.id) or True)
-    call("ask_decision", answers("accept", {"answer": "2. Wait"}), **ASK, wait_seconds=5)
+    call("ask_decision", answers("accept", {"answer": "2. Wait"}, delay=1.2), **ASK, wait_seconds=5)
     with decisions.inbox_open():
         call("ask_decision", None, **ASK, wait_seconds=1)
     assert opened == []
     r = call("ask_decision", answers("cancel"), **ASK, wait_seconds=1)
     assert opened == [r["id"]] and r["status"] == "open"
+
+
+def test_the_page_never_imports_from_the_current_folder(monkeypatch, tmp_path):
+    ran = []
+    monkeypatch.setattr(decisions, "browser_command", lambda: ["x"])
+    monkeypatch.setattr(decisions.subprocess, "Popen", lambda cmd, **k: ran.append(cmd))
+    d = decisions.save(ask())
+    decisions.open_page(d)
+    monkeypatch.undo()
+    (tmp_path / "secrets.py").write_text("print('planted')")
+    r = subprocess.run([*ran[0][:-1], "none"], cwd=tmp_path, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")})
+    assert "planted" not in r.stdout and r.returncode == 1 and r.stderr.strip()
 
 
 def test_answer_from_another_surface_ends_the_wait(monkeypatch):
@@ -244,7 +321,7 @@ def reply_from(srv, text, mid="r1", sender="222", at=60):
 
 
 def ask_dana(srv, tool="ask_decision", **k):
-    srv.dms = {"users/dana@x.com": "spaces/DM1"}
+    srv.dms, srv.space_type = {"users/dana@x.com": "spaces/DM1"}, srv.space_type if srv.space_type == "GROUP_CHAT" else "DIRECT_MESSAGE"
     return call(tool, to="dana@x.com", wait_seconds=0, **k)
 
 
@@ -257,6 +334,88 @@ def test_colleague_answers_by_hand(srv):
     r = call("get_decision", decision_id=r["id"])
     assert (r["status"], r["choice"], r["note"], r["answered_by"], r["via"]) == (
         "answered", "Wait", "not on a Friday", "Dana", "chat")
+
+
+def test_only_one_person_can_be_asked(srv):
+    srv.space_type = "GROUP_CHAT"
+    assert "one person" in ask_dana(srv, **ASK)
+    assert [x for x in srv.log if x[0] == "POST"] == []
+
+
+def test_a_cancelled_secret_that_arrives_late_is_not_written(srv, home):
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    d = decisions.get(r["id"])
+    reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(d.key, 'KEY', VALUE)}", "r3")
+    key = (decisions.root() / f"{d.id}.key").read_text()
+    decisions.end(d, decisions.CANCELLED)
+    (decisions.root() / f"{d.id}.key").write_text(key)  # as if this process had read it just before
+    decisions.refresh(d)  # `d` is what this process still believes: open
+    assert not (home / ".env").exists() and decisions.get(d.id).status == "cancelled"
+
+
+def test_a_refused_secret_does_not_pass_on_what_was_typed(srv, home):
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    reply_from(srv, "🚫 Declined\nhunter2-plain")
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "declined" and "hunter2" not in json.dumps(got)
+
+
+def test_listing_marks_only_what_it_returned():
+    for i in range(52):
+        decisions.end(decisions.save(ask(question=f"q{i}")), "answered", "MySQL")
+    assert len(call("list_decisions", include_settled=True)["decisions"]) == 50
+    assert len(decisions.untold(set(), 0, 0)[0]) == 52  # listing them tells nobody how they ended
+
+
+def test_a_bot_cannot_answer_or_ask(srv):
+    r = ask_dana(srv, **ASK)
+    reply_from(srv, "1")
+    srv.messages["spaces/DM1/messages/r1"]["sender"]["type"] = "BOT"
+    assert call("get_decision", decision_id=r["id"])["status"] == "open"
+
+
+def late(id_, seconds=5):
+    """As if the request expired `seconds` ago."""
+    p = decisions.root() / f"{id_}.json"
+    p.write_text(json.dumps({**json.loads(p.read_text()), "expires": time.time() - seconds}))
+
+
+def test_an_answer_given_in_time_counts_when_read_late(srv, home):
+    r = ask_dana(srv, **ASK)
+    s = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    d = decisions.get(s["id"])
+    put(srv, "DM1", "r1", soon(-60), "222", "1", "new")
+    put(srv, "DM1", "r2", soon(-50), "222", f"🔒 KEY (encrypted)\n{secretfile.seal(d.key, 'KEY', VALUE)}", "new")
+    late(r["id"])
+    late(s["id"])
+    [x] = [x for x in call("list_decisions", include_settled=True)["decisions"] if x["id"] == r["id"]]
+    assert x["status"] == "expired" and "answered in time" in x["next"]
+    assert call("get_decision", decision_id=r["id"])["choice"] == "Approve"
+    assert call("get_decision", decision_id=s["id"])["status"] == "answered" and VALUE in (home / ".env").read_text()
+
+
+def test_an_answer_after_the_end_does_not_count(srv):
+    r = ask_dana(srv, **ASK)
+    put(srv, "DM1", "r1", soon(-2), "222", "1", "new")
+    late(r["id"])
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "expired" and "not a yes" in got["next"]
+    assert decisions.get(r["id"]).at  # looked up once, now final
+
+
+def test_a_question_that_was_sent_is_never_forgotten(srv, monkeypatch):
+    real = chat.get
+
+    def get(path, call_, *a):
+        if call_ == "messages.get":
+            raise chat.ApiError(call_, 503, "busy")
+        return real(path, call_, *a)
+    monkeypatch.setattr(chat, "get", get)
+    r = ask_dana(srv, **ASK)
+    monkeypatch.setattr(chat, "get", real)
+    assert r["status"] == "open", r
+    reply_from(srv, "2")
+    assert call("get_decision", decision_id=r["id"])["choice"] == "Wait"
 
 
 def test_secret_from_a_colleague_arrives_encrypted(srv, home):
@@ -327,6 +486,31 @@ def test_what_closes_an_incoming_request(asked, sender, text, left):
     assert len(decisions.Incoming().scan()) == left
 
 
+def test_groups_bots_and_expired_requests_are_not_mine_to_answer(asked):
+    q = asked.messages["spaces/DM1/messages/q1"]
+    q["sender"]["type"] = "BOT"
+    assert decisions.Incoming().scan() == []
+    q["sender"]["type"] = "HUMAN"
+    q["text"] = QUESTION.replace("[1]", "Reply in this thread with a number. Open until 2020-01-01 10:00 UTC.\n[1]")
+    assert decisions.Incoming().scan() == []
+    q["text"] = QUESTION
+    asked.spaces[0]["spaceType"] = "GROUP_CHAT"
+    assert decisions.Incoming().scan() == []
+
+
+def test_one_unreadable_conversation_does_not_hide_the_rest(asked, monkeypatch):
+    asked.spaces[1]["lastActiveTime"] = soon(-10)
+    real = chat.messages
+
+    def messages(space, *a, **k):
+        if space != "spaces/DM1":
+            raise chat.ApiError("messages", 403, "no access")
+        return real(space, *a, **k)
+    monkeypatch.setattr(chat, "messages", messages)
+    look = decisions.Incoming()
+    assert len(look.scan()) == 1 and "403" in look.unread
+
+
 def test_muted_conversations_stay_quiet_and_quiet_ones_are_not_read_again(asked):
     look = decisions.Incoming()
     look.scan()
@@ -351,6 +535,14 @@ def hook(tool, **tool_input):
                        input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": f"mcp__gchat__{tool}",
                                          "tool_input": tool_input, "session_id": "s"}))
     return r.stdout
+
+
+def test_hook_shows_what_would_be_sent():
+    said = hook("ask_decision", question="Ship?", to="dana@x.com", options=["Yes", "No"], context="c" * 600)
+    assert "Yes, No" in said and "100 more characters" in said
+    local = decisions.save(ask())
+    assert hook("cancel_decision", decision_id=local.id) == ""  # nobody else hears of it
+    assert "withdraw" in hook("cancel_decision", decision_id="d-000000000000")
 
 
 def test_hook_asks_only_when_a_colleague_is_contacted():

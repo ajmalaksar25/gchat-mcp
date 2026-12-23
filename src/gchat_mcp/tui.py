@@ -38,12 +38,20 @@ def width(s: str) -> int:
     return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
 
+def _head(s: str, n: int) -> str:
+    """The longest start of `s` that takes at most `n` columns."""
+    used = 0
+    for i, c in enumerate(s):
+        used += width(c)
+        if used > n:
+            return s[:i]
+    return s
+
+
 def fit(s: str, n: int) -> str:
     """`s` in exactly `n` columns."""
     if width(s) > n:
-        while s and width(s) > n - 1:
-            s = s[:-1]
-        s += "…"[:max(0, n)]
+        s = _head(s, n - 1) + "…"[:max(0, n)]
     return s + " " * (n - width(s))
 
 
@@ -59,12 +67,16 @@ def wrap(text: str, n: int) -> list[str]:
             if line:
                 out.append(line)
             while width(word) > n:
-                cut = next(i for i in range(len(word), 0, -1) if i == 1 or width(word[:i]) <= n)
-                out.append(word[:cut])
-                word = word[cut:]
+                part = _head(word, n) or word[0]
+                out.append(part)
+                word = word[len(part):]
             line = word
         out.append(line)
     return out
+
+
+class Paste(str):
+    """Text that was pasted: only ever text, never keys."""
 
 
 class Inbox:
@@ -78,6 +90,7 @@ class Inbox:
         self.typing = ""  # what the input line is for: answer | decline | secret
         self.text, self.status, self.sending = "", "", set()
         self.running = True
+        self.deaf = 0.0  # until when input is dropped: the rest of a paste that was refused
 
     # --- data
     def rows(self, tab: int | None = None) -> list[Decision]:
@@ -88,7 +101,10 @@ class Inbox:
 
     def current(self) -> Decision | None:
         rows = self.rows()
-        return next((d for d in rows if d.id == self.at), None) or (rows[0] if rows and self.view == "list" else None)
+        d = next((d for d in rows if d.id == self.at), None) or (rows[0] if rows and self.view == "list" else None)
+        if d and self.view == "list":
+            self.at = d.id  # stays on this one when newer ones arrive
+        return d
 
     def sent(self, d: Decision, said: str, ok: bool) -> None:
         if ok:
@@ -97,6 +113,27 @@ class Inbox:
         self.status = said
 
     # --- keys
+    def feed(self, keys: list[str]) -> None:
+        """What one read of the terminal gave. A terminal without bracketed paste sends a paste as keys: line breaks
+        in the middle of one read give it away, and none of it may be taken for commands."""
+        now = time.monotonic()
+        if now < self.deaf:
+            self.deaf = now + 0.5
+            return
+        if "enter" in keys[:-1] and len(keys) > 8 and not any(isinstance(k, Paste) for k in keys):
+            keys, self.deaf = [Paste("".join("\n" if k == "enter" else k for k in keys if len(k) == 1 or k == "enter"))], now + 0.5
+        for k in keys:
+            self._paste(k) if isinstance(k, Paste) else self.key(k)
+
+    def _paste(self, text: str) -> None:
+        text = "\n".join(text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n"))
+        if not self.typing:
+            self.status = "Nothing was pasted: press r to write an answer first."
+        elif self.typing == "secret" and "\n" in text:
+            self.text, self.status = "", "Not taken: it has more than one line, and a .env file cannot hold that."
+        else:
+            self.text += "".join(c if c.isprintable() else " " for c in text)
+
     def key(self, k: str) -> None:
         if k == "quit":
             self.running = False
@@ -129,7 +166,7 @@ class Inbox:
             i = {"up": i - 1, "k": i - 1, "down": i + 1, "j": i + 1, "home": 0, "g": 0}.get(k, len(rows) - 1)
             self.at = rows[max(0, min(i, len(rows) - 1))].id
         elif k == "enter":
-            self.at, self.view, self.option = d.id, "detail", 0
+            self.at, self.view, self.option = d.id, "detail", -1  # nothing chosen: a second Enter must not answer
         else:
             self.at = d.id
             self._common(k, d)
@@ -140,10 +177,13 @@ class Inbox:
             self.view = "list"
         elif n and k in ("up", "k", "down", "j"):
             self.option = max(0, min(self.option + (1 if k in ("down", "j") else -1), n - 1))
+            self.status = ""
         elif k.isdecimal() and 0 < int(k) <= n:
             self.option = int(k) - 1
         elif k == "enter" and not d.asked_to:
-            if n:
+            if n and self.option < 0:
+                self.status = "Choose one first: ↑ ↓ or its number."
+            elif n:
                 self._send(d, choice=d.options[self.option])
             else:
                 self._start("secret" if d.kind == "secret" else "answer")
@@ -230,8 +270,10 @@ class Inbox:
                f" {DIM}{fit(f'{self._who(d)}, {ago(d.created)}', w - 2)}{OFF}", ""]
         end = []
         for i, o in enumerate(d.options):
-            mark = f"{ACCENT} > {OFF}{BOLD}" if i == self.option and not self.typing and not d.asked_to else "   "
-            end.append(f"{mark}{fit(f'{i + 1}  {o}' + ('  (recommended)' if o == d.recommended else ''), w - 4)}{OFF}")
+            on = i == self.option and not self.typing and not d.asked_to
+            for j, x in enumerate(wrap(o + ("  (recommended)" if o == d.recommended else ""), w - 7)):
+                end.append(f"{ACCENT + ' > ' + OFF + BOLD if on and not j else '   ' + BOLD * on}"
+                           f"{f'{i + 1}  ' if not j else '   '}{x}{OFF}")
         if self.typing:
             label = {"answer": "Your answer", "decline": "Reason (optional)", "secret": "Value (hidden)"}[self.typing]
             label = label if width(label) < w - 10 else ""
@@ -283,9 +325,13 @@ class Worker(threading.Thread):
             else:
                 from . import chat  # here: the first screen, and use without Chat, do without Google's libraries
                 with chat.call():
-                    found, note = self.incoming.scan(), ""
+                    found = self.incoming.scan()
+                    note = self.incoming.unread
                     for d in decisions.all_():
-                        decisions.refresh(d)
+                        try:
+                            decisions.refresh(d)
+                        except Exception as e:  # noqa: BLE001 (one that fails must not hide the others)
+                            note = f"{d.question}: {one_line(str(e))}"
         except Exception as e:  # noqa: BLE001 (an outage must not end the inbox)
             return self._back(lambda e=e: setattr(self.inbox, "chat_note", f"Google Chat: {one_line(str(e))}"))
 
@@ -300,6 +346,30 @@ class Worker(threading.Thread):
 
 def keys_in(text: str) -> list[str]:
     return [KEYS.get(k, k) for k in KEY_RE.findall(text)]
+
+
+class Reader:
+    """Terminal input as keys and pastes; a paste may take several reads."""
+    ON, OFF = "\x1b[200~", "\x1b[201~"
+
+    def __init__(self):
+        self.held: str | None = None  # the paste so far
+
+    def __call__(self, text: str) -> list[str]:
+        out = []
+        while text:
+            if self.held is None:
+                before, mark, text = text.partition(self.ON)
+                out += keys_in(before)
+                if mark:
+                    self.held = ""
+            else:
+                self.held += text
+                body, mark, text = self.held.partition(self.OFF)  # the end mark can be split over two reads
+                if mark:
+                    out.append(Paste(body))
+                    self.held = None
+        return out
 
 
 def main() -> int:
@@ -321,6 +391,7 @@ def main() -> int:
             os.write(wr, b"x")
     inbox = Inbox(lambda d, **answer: worker.jobs.put((d, answer)))
     worker = Worker(inbox, wake)
+    read = Reader()
     old, decode = termios.tcgetattr(fd), codecs.getincrementaldecoder("utf-8")("ignore").decode
     signal.signal(signal.SIGWINCH, wake)
     signal.signal(signal.SIGTERM, lambda *_: (inbox.key("quit"), wake()))
@@ -328,12 +399,13 @@ def main() -> int:
     with decisions.inbox_open():
         try:
             tty.setraw(fd)
-            out.write("\x1b[?1049h\x1b[?25l")
+            out.write("\x1b[?1049h\x1b[?25l\x1b[?2004h")  # own screen, no cursor, pastes marked as such
             while inbox.running:
                 while not worker.results.empty():
                     worker.results.get()()
                 if (now := (decisions.stamp(), int(time.time() // 30))) != (seen, minute):  # 30 s: ages and expiry
-                    seen, minute = now
+                    # changed within the last second: look again, file times are too coarse to tell two writes apart
+                    seen, minute = now if time.time_ns() - now[0] > 1_000_000_000 else (None, now[1])
                     inbox.local = decisions.all_()
                 w, h = os.get_terminal_size(out.fileno())
                 screen = "\x1b[H" + "\r\n".join(x + "\x1b[K" for x in inbox.render(w or 80, h or 24)) + "\x1b[J"
@@ -350,10 +422,9 @@ def main() -> int:
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    for k in keys_in(decode(data)):
-                        inbox.key(k)
+                    inbox.feed(read(decode(data)))
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
-            out.write("\x1b[?25h\x1b[?1049l")
+            out.write("\x1b[?2004l\x1b[?25h\x1b[?1049l")
             out.flush()
     return 0

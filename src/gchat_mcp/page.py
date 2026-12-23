@@ -1,8 +1,8 @@
 """`gchat-mcp page <decision>`: one request on a local web page, for what a terminal does badly (long context, a
 secret) or when no terminal is open. Plain HTML from the standard library, no JavaScript.
 
-It listens on 127.0.0.1 only, on a random port, under an unguessable path, and stops once the request is settled or
-after 15 minutes.
+It listens on 127.0.0.1 only, on a random port, under an unguessable path, and stops once it is answered here or
+after 15 minutes. An open form leaves the browser before that, so it can never be sent to whatever has the port next.
 """
 import contextlib
 import hashlib
@@ -14,12 +14,14 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs
 
 from . import decisions
 from .decisions import Decision
 
 LIFETIME = 15 * 60
+LEAVE = 90  # seconds before the end at which a form that is still open goes away (background tabs run timers late)
 MAX_BODY = 1 << 20
 STYLE = """
 :root{color-scheme:light dark;--bg:light-dark(#fafaf9,#161618);--card:light-dark(#fff,#1e1e21);
@@ -65,12 +67,13 @@ def where(d: Decision) -> str:
         "Your answer goes to the agent on this computer"
 
 
-def shell(title: str, body: str, nonce: str) -> str:
-    return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+def shell(title: str, body: str, nonce: str, leave: int = 0) -> str:
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            + (f'<meta http-equiv="refresh" content="{leave};url=about:blank">' if leave else "") +
             f'<title>{e(title)}</title><style nonce="{nonce}">{STYLE}</style><main>{body}</main></html>')
 
 
-def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str) -> str:
+def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str, leave: int = LIFETIME - LEAVE) -> str:
     asked = ago(d.created)
     head = (f'<p class="soft">{e(d.asked_by)} asked {"just now" if asked == "now" else asked + " ago"}</p>'
             f'<h1>{"Needs " if d.kind == "secret" else ""}{e(d.question)}</h1>')
@@ -92,7 +95,7 @@ def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str) -> 
     return shell(d.question, head + text + (f'<p class="bad" role="alert">{e(error)}</p>' if error else "")
                  + f'<form method="post">{fields}<div class="row"><button class="main" name="do" value="answer">{main}'
                  f'</button><button name="do" value="decline">Decline</button></div></form>'
-                 f'<p class="soft after">{e(where(d))}.</p>', nonce)
+                 f'<p class="soft after">{e(where(d))}.</p>', nonce, leave)
 
 
 def closed(title: str, text: str, nonce: str) -> str:
@@ -107,6 +110,7 @@ class Page(ThreadingHTTPServer):
         self.d, self.thread, self.path, self.lock = d, thread, f"/{secrets.token_urlsafe(24)}", threading.Lock()
         self.host = f"127.0.0.1:{self.server_address[1]}"
         self.url, self.done = f"http://{self.host}{self.path}", False
+        self.stop, self.forms = time.monotonic() + LIFETIME, 0  # forms: how many tabs may still show one
 
     def settled(self) -> str:
         """The status when it was settled elsewhere (terminal, prompt), else ''."""
@@ -116,10 +120,11 @@ class Page(ThreadingHTTPServer):
         return "" if status == decisions.OPEN else status
 
     def wait(self, lifetime: float = LIFETIME) -> None:
-        """Serve until settled or out of time."""
+        """Serve until answered or out of time. While a form may be open in a tab, the port is kept even when the
+        request was settled elsewhere."""
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
-        stop = time.monotonic() + lifetime
-        while time.monotonic() < stop and not self.done and not self.settled():
+        self.stop = time.monotonic() + lifetime
+        while time.monotonic() < self.stop and (self.forms or not (self.done or self.settled())):
             time.sleep(0.5)
         time.sleep(0.5)  # let the last response leave
         self.shutdown()
@@ -138,18 +143,23 @@ class Handler(BaseHTTPRequestHandler):
         body = make(nonce).encode()
         self.send_response(status)
         for k, v in {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(body)),
-                     "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+                     "Cache-Control": "no-store", "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
                      "Content-Security-Policy": f"default-src 'none'; style-src 'nonce-{nonce}'; form-action 'self'; "
                                                 "frame-ancestors 'none'; base-uri 'none'"}.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
+    def form(self, status: int, error: str) -> None:
+        s = self.server
+        leave = max(1, int(s.stop - time.monotonic()) - LEAVE)
+        self.reply(status, lambda n: form(s.d, s.thread, error, n, leave))
+
     def allowed(self) -> bool:
         """Right path, and really addressed to this page (not through another site's name or form)."""
         s, origin = self.server, self.headers.get("Origin")
         ok = (secrets.compare_digest(self.path.encode(), s.path.encode()) and self.headers.get("Host") == s.host
-              and origin in (None, "null", f"http://{s.host}"))
+              and origin in ((None, f"http://{s.host}") if self.command == "GET" else (f"http://{s.host}",)))
         if not ok:
             self.reply(404, lambda n: closed("Not found", "Open the page again from your agent or the inbox.", n))
         return ok
@@ -160,28 +170,50 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if status := ("settled" if s.done else s.settled()):
             return self.reply(200, lambda n: closed(f"Already {status}", "You can close this tab.", n))
-        self.reply(200, lambda n: form(s.d, s.thread, "", n))
+        s.forms += 1
+        self.form(200, "")
 
     def do_POST(self):
         if not self.allowed():
             return
-        s, size = self.server, int(self.headers.get("Content-Length") or 0)
+        s, length = self.server, self.headers.get("Content-Length", "")
+        size = int(length) if length.isdecimal() else MAX_BODY + 1
         if size > MAX_BODY:
             return self.reply(413, lambda n: closed("Too long", "Shorten the answer and try again.", n))
         got = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode("utf-8", "replace")).items()}
         i = got.get("choice", "")
         choice = s.d.options[int(i)] if i.isdecimal() and int(i) < len(s.d.options) else ""
         with s.lock:  # a double click is one answer
-            if s.done:
-                return self.reply(200, lambda n: closed("Already settled", "You can close this tab.", n))
+            if status := ("settled" if s.done else s.settled()):
+                s.forms = max(0, s.forms - 1)
+                return self.reply(200, lambda n: closed(f"Already {status}", "You can close this tab.", n))
             try:
                 said = decisions.answer(s.d, "page", choice, got.get("note", ""), got.get("do") == "decline",
                                         got.get("secret", ""))
             except Exception as err:  # noqa: BLE001 (shown to the person, who can fix it or try again)
-                text = str(err)
-                return self.reply(400, lambda n: form(s.d, s.thread, text, n))
+                return self.form(400, str(err))
             self.reply(200, lambda n: closed(said, "You can close this tab.", n))
-            s.done = True
+            s.done, s.forms = True, max(0, s.forms - 1)
+
+
+def show(url: str) -> None:
+    """Open it in the user's browser, if there is one, without the address in any command line."""
+    command, given = decisions.browser_command(), url + "\n"
+    if not command:
+        return
+    if command[0] == "osascript":
+        given = f'open location "{url}"\n'
+    elif command[0] == "xdg-open":
+        # in the home folder, not hidden: a browser from a snap can read nothing else of ours
+        path = Path.home() / f"gchat-mcp-{secrets.token_hex(4)}.html"
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(f'<!doctype html><meta http-equiv="refresh" content="0;url={url}">')
+        threading.Timer(20, path.unlink, kwargs={"missing_ok": True}).start()
+        command, given = [*command, str(path)], ""
+    with contextlib.suppress(OSError):
+        p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        p.stdin.write(given)
+        p.stdin.close()
 
 
 def main(argv: list[str]) -> int:
@@ -209,14 +241,14 @@ def main(argv: list[str]) -> int:
             decisions.fcntl.flock(fd, decisions.fcntl.LOCK_EX | decisions.fcntl.LOCK_NB)
     except BlockingIOError:
         print("This request is already open in a page.", file=sys.stderr)
+        show(lock.read_text().strip())  # the tab may have been closed
         return 0
     try:
         page = Page(d, thread)
+        os.truncate(fd, 0)
+        os.write(fd, page.url.encode())
         print(page.url, flush=True)
-        if command := decisions.browser_command():
-            with contextlib.suppress(OSError):
-                subprocess.Popen([*command, page.url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+        show(page.url)
         with contextlib.suppress(KeyboardInterrupt):
             page.wait()
     finally:

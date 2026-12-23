@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover (Windows)
 VERSION = 1
 KEEP_DAYS = 30  # reported ids older than this are forgotten (triggers that old are outside any `since`)
 KEEP_MAX = 5000
+AGENT_KEY = "agent:"  # before the ids of agent messages, so agent_inbox and the inbox count on their own
 DEFAULT_TZ = fmt.LOCAL.key  # until the user sets one with inbox_settings
 QUIET_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 SPACE_PREFS = ("mute", "important")
@@ -109,9 +110,9 @@ def record(state: dict, msgs, now: datetime) -> None:
 def prune(state: dict, now: datetime) -> None:
     cut = now - timedelta(days=KEEP_DAYS)
     rep = {k: v for k, v in state["reported"].items() if datetime.fromisoformat(v) >= cut}
-    if len(rep) > KEEP_MAX:
-        rep = dict(sorted(rep.items(), key=lambda kv: kv[1])[-KEEP_MAX:])
-    state["reported"] = rep
+    agent = {k: rep.pop(k) for k in list(rep) if k.startswith(AGENT_KEY)}  # capped apart: neither crowds the other out
+    state["reported"] = {k: v for part in (rep, agent)
+                         for k, v in sorted(part.items(), key=lambda kv: kv[1])[-KEEP_MAX:]}
 
 
 def _stamp_ok(v) -> bool:

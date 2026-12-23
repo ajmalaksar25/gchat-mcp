@@ -21,4 +21,7 @@ Out of scope: Google's APIs and OAuth, your MCP client and its model, and SubQ's
 - `send_file` opens the file once with `O_NOFOLLOW` and refuses secrets locations and symlinks.
 - Tokens are stored with mode 0600 and never printed.
 - `request_secret` writes only to `.env` files, never returns or logs the value, and between colleagues sends only
-  ciphertext made for that one request. The local page checks a random path, `Host` and `Origin`.
+  ciphertext made for that one request. The key is not authenticated beyond the Google account that sent the request.
+- Decisions and secrets are asked and answered only in direct messages, and messages from bots are ignored.
+- The local page checks a random path, `Host` and `Origin`, and its address is never in a command line. On Linux it is
+  handed to the browser in a 0600 file in your home folder that is deleted after 20 seconds.

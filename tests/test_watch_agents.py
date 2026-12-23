@@ -72,7 +72,7 @@ def test_without_the_flag_nothing_changes(srv):
     assert any(e["message_id"].endswith("/g1") for e in lines)  # an ordinary message, as before
 
 
-def test_local_answer_is_printed_once_whatever_number_of_watchers(srv):
+def test_local_answer_is_printed_once_and_not_after_a_restart(srv):
     d = decisions.save(ask())
     assert run() == []
     ended(d, choice="Postgres", note="keep backups")
@@ -92,8 +92,32 @@ def test_answer_the_tool_already_returned_is_not_printed(srv):
 def test_fresh_answer_is_left_for_the_waiting_tool_then_printed(srv):
     d = decisions.save(ask())
     ended(d, ago=0, choice="Postgres")
-    assert decisions.untold() == ([], True)
-    assert [x.id for x in decisions.untold(settle=0)[0]] == [d.id]
+    seen = set()
+    assert decisions.untold(seen, 0) == ([], True)
+    assert [x.id for x in decisions.untold(seen, 0, settle=0)[0]] == [d.id]
+
+
+def test_every_running_watcher_prints_it_and_a_later_one_does_not(srv):
+    a, b = watch.Agents(), watch.Agents()
+    a.since = b.since = time.time() - 60
+    ended(decisions.save(ask()), choice="Postgres")
+    assert len(a.ended()) == len(b.ended()) == 1 and a.ended(True) == b.ended(True) == []
+    assert run() == []
+
+
+def test_listing_does_not_take_the_line_away(srv):
+    ended(decisions.save(ask()), choice="Postgres")
+    call_tool("list_decisions", include_settled=True)
+    assert [e["event"] for e in run()] == ["decision"]
+
+
+def test_a_local_problem_is_a_note_not_an_outage(srv, monkeypatch):
+    d = ask(asked_to="Dana")
+    d.space, d.message, d.thread = "spaces/DM1", "spaces/DM1/messages/q", "spaces/DM1/threads/T"
+    decisions.save(d)
+    monkeypatch.setattr(decisions, "refresh", lambda d: (_ for _ in ()).throw(ValueError("The folder /x does not exist.")))
+    lines = run(polls=4)
+    assert [e["event"] for e in lines] == ["note"] and "/x" in lines[0]["text"]
 
 
 def test_expired_request_is_printed(srv):

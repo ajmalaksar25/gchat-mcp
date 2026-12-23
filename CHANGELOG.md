@@ -4,6 +4,12 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+**Upgrading:** if you use the approval hook, add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to
+its matchers (README, "Approval"); otherwise the new tools send without it asking.
+
+### Fixed
+- The documented setup installs from this repository. It named a PyPI package that does not exist.
+
 ### Changed
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
   classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default

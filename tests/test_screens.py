@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import pytest
 
 from gchat_mcp import auth, decisions, tui
+from gchat_mcp import page as page_
 from gchat_mcp.page import Page
 
 SRC = str(Path(__file__).parents[1] / "src")
@@ -45,6 +46,48 @@ def box():
     b = tui.Inbox(lambda d, **a: sent.append((d.id, a)))
     b.sent_calls = sent
     return b
+
+
+PEM = "-----BEGIN PRIVATE KEY-----\rMIIrdq1\rrsecretpart2\r-----END PRIVATE KEY-----\r"
+
+
+@pytest.mark.parametrize("raw", [f"\x1b[200~{PEM}\x1b[201~", PEM])
+def test_a_pasted_key_is_only_ever_text(box, home, raw):
+    add(age=60)
+    add("API_KEY", (), secret=True, save_to=str(home / ".env"))
+    box.local, read = decisions.all_(), tui.Reader()
+    box.feed(read(raw))  # on the list: no key of it does anything
+    assert (box.view, box.typing, box.sent_calls) == ("list", "", [])
+    box.deaf = 0
+    press(box, "enter", "enter")
+    for i in range(0, len(raw), 40) if raw[0] == "\x1b" else (0,):  # over several reads
+        box.feed(read(raw[i:i + 40]))
+    assert box.sent_calls == [] and box.typing == "secret" and box.text == "" and "more than one line" in screen(box)
+    box.feed(["r"] * (raw is PEM))  # the rest of the same paste is dropped too
+    box.deaf = 0
+    box.feed(read("\x1b[200~one-line\n\x1b[201~"))
+    press(box, "enter")
+    assert [a for _, a in box.sent_calls] == [{"secret": "one-line"}]
+
+
+def test_two_enters_answer_nothing(box):
+    add()
+    box.local = decisions.all_()
+    press(box, "enter", "enter", "enter")
+    assert box.sent_calls == [] and "Choose one first" in screen(box)
+
+
+def test_long_options_are_shown_whole(box):
+    add(options=("Keep it", "Delete " + "very " * 20 + "for good"))
+    box.local = decisions.all_()
+    press(box, "enter")
+    assert "for good" in screen(box)
+
+
+def test_very_long_words_draw_fast():
+    start = time.monotonic()
+    assert "".join(tui.wrap("x" * 8000, 78)) == "x" * 8000 and tui.fit("質" * 8000, 20).endswith("… ")
+    assert time.monotonic() - start < 0.5
 
 
 def press(b, *keys):
@@ -88,7 +131,7 @@ def test_write_decline_and_escape(box):
 def test_failed_send_puts_it_back(box):
     d = add()
     box.local = decisions.all_()
-    press(box, "enter", "enter")
+    press(box, "enter", "1", "enter")
     assert box.rows() == []
     box.sent(d, "HTTP 503", False)
     assert [x.id for x in box.rows()] == [d.id] and "HTTP 503" in screen(box)
@@ -153,6 +196,8 @@ def test_on_a_real_terminal(home):
     assert decisions.get(d.id).via == "terminal"
     add("Another one?")  # appears by itself
     until("Another one?")
+    os.write(fd, b"\x1b[200~q\rq\x1b[201~")  # a paste is not a key press
+    until("Nothing was pasted")
     os.write(fd, b"q")
     until("\x1b[?1049l")  # the normal screen is back
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
@@ -172,13 +217,14 @@ def page():
         return p, t
     yield start
     for p, t in pages:
-        p.done = True
+        p.done, p.forms = True, 0
         t.join(5)
         assert not t.is_alive()
 
 
 def http_(p, method="GET", path=None, host=None, origin=None, **form):
     c = http.client.HTTPConnection("127.0.0.1", p.server_address[1], timeout=5)
+    origin = origin or (f"http://{p.host}" if method == "POST" else "")  # as browsers do
     c.request(method, path or p.path, urlencode(form) if form else None,
               {"Host": host or p.host, **({"Origin": origin} if origin else {})})
     r = c.getresponse()
@@ -209,6 +255,7 @@ def test_page_refuses_other_paths_hosts_and_sites(page):
     for k in ({"path": "/"}, {"path": p.path + "x"}, {"host": "evil.example"}, {"origin": "https://evil.example"}):
         assert http_(p, **k)[0].status == 404
         assert http_(p, "POST", do="answer", choice="0", **k)[0].status == 404
+    assert http_(p, "POST", origin="null", do="answer", choice="0")[0].status == 404
     assert decisions.get(d.id).status == "open"
 
 
@@ -220,6 +267,40 @@ def test_page_closes_when_answered_elsewhere(page):
     assert not t.is_alive()
 
 
+def test_an_open_form_leaves_before_the_port_is_free(page):
+    d = add()
+    p, t = page(d)
+    _, body = http_(p)
+    assert 'http-equiv="refresh"' in body and "about:blank" in body
+    decisions.answer(d, "terminal", "MySQL")
+    time.sleep(1.5)
+    assert t.is_alive()  # the tab may still send, so nobody else may get this port
+    assert "Already answered" in http_(p, "POST", do="answer", choice="0")[1]
+    t.join(5)
+    assert not t.is_alive() and decisions.get(d.id).choice == "MySQL"
+
+
+@pytest.mark.parametrize("command", [["osascript", "-"], ["powershell.exe", "-Command", "x"], ["xdg-open"]])
+def test_the_address_is_in_no_command_line(monkeypatch, home, command):
+    ran = []
+
+    class Popen:
+        def __init__(self, cmd, **k):
+            ran.append(cmd)
+            self.stdin = open(home / "stdin", "w")
+    monkeypatch.setattr(decisions, "browser_command", lambda: command)
+    monkeypatch.setattr(page_.subprocess, "Popen", Popen)
+    monkeypatch.setattr(page_.Path, "home", lambda: home)
+    monkeypatch.setattr(page_.threading, "Timer", lambda *a, **k: threading.Thread())
+    page_.show("http://127.0.0.1:1/secret")
+    assert "secret" not in " ".join(ran[0])
+    if command == ["xdg-open"]:
+        f = Path(ran[0][1])
+        assert "http://127.0.0.1:1/secret" in f.read_text() and f.stat().st_mode & 0o777 == 0o600
+    else:
+        assert "http://127.0.0.1:1/secret" in (home / "stdin").read_text()
+
+
 def test_page_command_prints_its_address_and_saves_a_secret(home):
     d = add("API_KEY", (), secret=True, save_to=str(home / ".env"))
     env = {**os.environ, "PYTHONPATH": SRC}
@@ -229,7 +310,7 @@ def test_page_command_prints_its_address_and_saves_a_secret(home):
     again = subprocess.run([sys.executable, "-m", "gchat_mcp.cli", "page", d.id], capture_output=True, text=True, env=env)
     assert "already open" in again.stderr
     c = http.client.HTTPConnection(host, timeout=5)
-    c.request("POST", "/" + path, urlencode({"do": "answer", "secret": "v-1"}))
+    c.request("POST", "/" + path, urlencode({"do": "answer", "secret": "v-1"}), {"Origin": f"http://{host}"})
     assert "Saved API_KEY" in c.getresponse().read().decode()
     assert proc.wait(10) == 0
     assert (home / ".env").read_text() == "API_KEY=v-1\n"

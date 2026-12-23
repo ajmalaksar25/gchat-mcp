@@ -52,7 +52,7 @@ class Agents:
     def __init__(self):
         self.seen: dict[str, str] = {}
         self.notes: set[str] = set()
-        self.stamp = -1
+        self.stamp, self.done, self.since = -1, set(), time.time()
         self.printed: set[str] = set()  # message ids, so the chats and the inbox do not print them again
 
     def ended(self, always: bool = False) -> list[dict]:
@@ -60,7 +60,7 @@ class Agents:
         stamp = decisions.stamp()
         if stamp == self.stamp and not always:
             return []
-        found, again = decisions.untold()
+        found, again = decisions.untold(self.done, self.since)
         # a folder changed within the last second is looked at again: file times are too coarse to tell two writes apart
         self.stamp = -1 if again or time.time_ns() - stamp < 1_000_000_000 else stamp
         return [{"event": "decision", "decision_id": d.id, "status": d.status, "question": d.question,
@@ -69,17 +69,22 @@ class Agents:
 
     def poll(self) -> tuple[list[dict], Exception | None]:
         """One look at Chat. A request whose thread cannot be read does not silence the rest."""
-        error, out = None, []
+        error, out, notes = None, [], []
         for d in decisions.all_():
-            if d.status == decisions.OPEN and d.space:
+            if d.unsettled and d.space:
                 try:
                     decisions.refresh(d)
                 except auth.AuthError:
                     raise
+                except ValueError as e:  # something on this computer, such as a folder that is gone; Chat is fine
+                    notes.append(f"{d.id} ({d.question}): {e}")
                 except Exception as e:
                     error = e
-        messages, notes = server._agent_new(server._since("", server.AGENT_DAYS), self.seen)
+        messages, more = server._agent_new(server._since("", server.AGENT_DAYS), self.seen)
+        notes += more
         for a in messages:
+            if a.message_id in self.printed:  # it arrived between two reads and was printed as a chat message
+                continue
             self.printed.add(a.message_id)
             out.append({"event": "agent", **a.model_dump(), "text": a.text[:AGENT_CAP],
                         **({"truncated": True} if len(a.text) > AGENT_CAP else {})})
@@ -135,6 +140,8 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
                     for e in events + await _in_thread(lambda: f.classify(f.commit(fetched), only)):
                         if e.get("message_id") not in printed:
                             emit(e, out)
+                            if ag and e.get("message_id"):
+                                printed.add(e["message_id"])
                 except (auth.AuthError, follow.NoMatch):
                     raise
                 except Exception as e:

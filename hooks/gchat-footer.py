@@ -127,6 +127,20 @@ def _bytes_note(a: dict) -> str:
     return f", {size} bytes, sha256 {sha[:16]}..." if sha else f", {size} bytes, no sha256"
 
 
+def _cut(text, n: int = 200) -> str:
+    text = str(text or "")
+    return text if len(text) <= n else f"{text[:n]}… ({len(text) - n} more characters)"
+
+
+def _asks_colleague(decision_id: str) -> bool:
+    """Whether withdrawing this decision posts in Google Chat."""
+    root = os.environ.get("GCHAT_MCP_DECISIONS_DIR") or Path.home() / ".config" / "gchat-mcp" / "decisions"
+    try:
+        return bool(json.loads((Path(root).expanduser() / f"{Path(decision_id).name}.json").read_text())["space"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
 def reason(tool: str, a: dict) -> str:
     if tool == "add_reaction":
         return f'Google Chat reaction: {a.get("emoji") or "👍"} on {a.get("message_id")}'
@@ -150,11 +164,16 @@ def reason(tool: str, a: dict) -> str:
     if tool == "delete_message":
         return f'Google Chat DELETE: {a.get("message_id")}'
     if tool == "agent_send":
-        return f'Google Chat message to the agent of {a.get("to")}: {str(a.get("text"))[:200]}'
+        return f'Google Chat message to the agent of {a.get("to")}: {_cut(a.get("text"))}'
     if tool == "ask_decision":
-        return f'Google Chat question to {a.get("to")}: {str(a.get("question"))[:200]}'
+        return (f'Google Chat question to {a.get("to")}: {_cut(a.get("question"))}'
+                + (f' Options: {_cut(", ".join(map(str, a["options"])))}.' if a.get("options") else "")
+                + (f' Context: {_cut(a["context"], 500)}' if a.get("context") else ""))
     if tool == "request_secret":
-        return f'Google Chat request for the secret {a.get("name")} to {a.get("to")}, saved to {a.get("save_to")}'
+        return (f'Google Chat request for the secret {a.get("name")} to {a.get("to")}, saved to {a.get("save_to")}. '
+                f'Reason: {_cut(a.get("reason"), 500)}')
+    if tool == "cancel_decision":
+        return f'Google Chat: withdraw the question {a.get("decision_id")}'
     if tool == "set_notifications":
         return f'Google Chat notifications for {a.get("conversation_id")}: notify={a.get("notify") or "unchanged"}, mute={a.get("mute") or "unchanged"}'
     return "Google Chat send" + (": footer added" if FOOTER_ON else "")
@@ -170,6 +189,8 @@ if event.get("hook_event_name") == "PostToolUse":
 tool_input = dict(event.get("tool_input") or {})
 if tool in ("ask_decision", "request_secret") and not str(tool_input.get("to") or "").strip():
     sys.exit(0)  # asks this user, sends nothing
+if tool == "cancel_decision" and not _asks_colleague(str(tool_input.get("decision_id"))):
+    sys.exit(0)
 out = {"hookEventName": "PreToolUse"}
 changed = False
 if tool == "send_file" and isinstance(tool_input.get("path"), str):

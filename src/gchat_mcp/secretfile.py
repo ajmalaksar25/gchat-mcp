@@ -8,6 +8,7 @@ from pathlib import Path
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 FILE_NAMES = (".env", ".env.*", "*.env")
+SHARED = (".example", ".sample", ".template", ".dist", ".defaults")  # copies meant to be committed
 
 
 def is_wsl() -> bool:
@@ -26,11 +27,35 @@ def target(path: str) -> Path:
         raise ValueError(f"save_to must be a full path, got {path!r}.")
     if not any(fnmatch.fnmatch(p.name, pat) for pat in FILE_NAMES):
         raise ValueError(f"save_to must be a .env file (.env, .env.local, app.env), got {p.name!r}.")
+    if p.name.endswith(SHARED):
+        raise ValueError(f"save_to must not be {p.name}: such files are shared; use the real .env file.")
     if p.is_symlink() or (p.exists() and not p.is_file()):
         raise ValueError(f"Refusing {p}: it is not a regular file.")
     if not p.parent.is_dir():
         raise ValueError(f"The folder {p.parent} does not exist.")
     return p
+
+
+def _line(name: str) -> re.Pattern:
+    return re.compile(rf"^([ \t]*(?:export[ \t]+)?){name}[ \t]*=([^\r\n]*)", re.M)
+
+
+def _read(p: Path) -> str:
+    try:
+        with open(p, encoding="utf-8", newline="") as f:  # newline="": keep CRLF as it is
+            return f.read()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"Cannot read {p}: {e}") from e
+
+
+def check_old(p: Path, name: str) -> None:
+    """ValueError when NAME already has a value over several lines: replacing one line of it would break the file."""
+    for m in _line(name).finditer(_read(p)):
+        old = m[2].strip()
+        if old[:1] in ("'", '"') and not re.search(rf"(?<!\\)(?:\\\\)*{old[0]}", old[1:]):
+            raise ValueError(f"{name} in {p} holds a value of several lines: remove it there first.")
 
 
 def _quoted(value: str) -> str:
@@ -50,28 +75,35 @@ def write(path: str, name: str, value: str) -> str:
         raise ValueError("The value is empty.")
     if re.search(r"[\r\n\0]", value):
         raise ValueError("The value has more than one line; a .env file cannot hold it.")
-    old = p.read_text(encoding="utf-8") if p.exists() else ""
-    line = re.compile(rf"^([ \t]*(?:export[ \t]+)?){name}[ \t]*=.*$", re.M)
-    new, n = line.subn(lambda m: f"{m[1]}{name}={_quoted(value)}", old)
+    if "-----BEGIN" in value and "\\n" not in value:  # a browser's password field drops the line breaks
+        raise ValueError("This looks like a key of several lines; a .env file cannot hold it. Save it as its own file.")
+    check_old(p, name)
+    old = _read(p)
+    eol = "\r\n" if "\r\n" in old else "\n"
+    new, n = _line(name).subn(lambda m: f"{m[1]}{name}={_quoted(value)}", old)
     if not n:
-        new = old + ("\n" if old and not old.endswith("\n") else "") + f"{name}={_quoted(value)}\n"
+        new = old + (eol if old and not old.endswith("\n") else "") + f"{name}={_quoted(value)}{eol}"
     mode = p.stat().st_mode & 0o777 if p.exists() else 0o600
     tmp = p.with_name(f".env.tmp{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(new)
         os.chmod(tmp, mode)
         os.replace(tmp, p)
-    except BaseException:
+    except OSError as e:
         tmp.unlink(missing_ok=True)
-        raise
-    return _git_warning(p)
+        raise ValueError(f"Could not write {p}: {e.strerror}") from e
+    odd = "" if not re.search(r"['\\]|\$\{", value) else (
+        f"{name} has a quote, backslash or ${{...}}, which .env readers treat differently: check that your app loads it.")
+    seen = "Every user of this computer can read the file: run chmod 600 on it." if mode & 0o004 and not (
+        is_wsl() and str(p).startswith("/mnt/")) else ""  # Windows drives in WSL always look like that
+    return " ".join(x for x in (odd, seen, _git_warning(p)) if x)
 
 
 def _git_warning(p: Path) -> str:
     try:
-        r = subprocess.run(["git", "-C", str(p.parent), "check-ignore", "-q", p.name], capture_output=True, timeout=5)
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(p.parent), "check-ignore", "-q", p.name], capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return f"{p.name} is not ignored by git: add it to .gitignore before committing." if r.returncode == 1 else ""

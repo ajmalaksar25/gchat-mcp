@@ -4,8 +4,8 @@ One request, many surfaces: the agent client's own prompt, the terminal inbox (`
 or a Google Chat thread. All of them read and end the same record here, and the first answer wins.
 
 Stored as files under ~/.config/gchat-mcp/decisions (0700, files 0600): `<id>.json` is the request and never changes;
-`<id>.end.json` is how it ended, created once by an atomic link, so two surfaces cannot both answer. No daemon and no
-lock. This module imports nothing heavy at load (Google code only when a colleague is involved), which is what keeps
+`<id>.end.json` is how it ended, created once by an atomic link, so two surfaces cannot both answer. A short lock per
+request makes "write the secret" and "this is settled" one step, so a cancelled request never changes a file. No daemon. This module imports nothing heavy at load (Google code only when a colleague is involved), which is what keeps
 the inbox and the page small.
 """
 import contextlib
@@ -62,6 +62,11 @@ class Decision:
     @property
     def incoming(self) -> bool:
         return not self.id.startswith("d-")
+
+    @property
+    def unsettled(self) -> bool:
+        """Still to be looked up in Chat: open, or expired before anyone looked whether an answer came in time."""
+        return self.status == OPEN or (self.status == EXPIRED and bool(self.space) and not self.at)
 
 
 # --- text from other people and agents
@@ -120,7 +125,10 @@ def new(question: str, options: list[str] | None = None, recommended: str = "", 
     if secret:
         if not secretfile.NAME_RE.match(question):
             raise ValueError(f"name: must be an environment variable name, got {question!r}.")
+        if KEY_RE.search(context):
+            raise ValueError("reason: must not contain a `key:` line; the encryption key is added here.")
         save_to = str(secretfile.target(save_to))
+        secretfile.check_old(Path(save_to), question)
     now = time.time()
     return Decision(id=f"d-{secrets.token_hex(6)}", kind="secret" if secret else "choice" if options else "text",
                     question=question, options=options, recommended=one_line(recommended), context=clean(context).strip(),
@@ -170,36 +178,79 @@ def stamp() -> int:
         return 0
 
 
-def told(d: Decision) -> bool:
-    """Record that an agent has heard how this ended (a tool returned it, or a watcher printed it). True for the
-    first to say so, which is how each ending is printed once, whatever number of watchers run."""
-    return _write(root() / f"{d.id}.told", "", once=True)
+def told(d: Decision, who: str = "tool") -> None:
+    """Record that an agent has heard how this ended: a tool returned it, or a watcher printed it."""
+    _write(root() / f"{d.id}.told", who, once=True)
 
 
-def untold(settle: float = 2.0) -> tuple[list[Decision], bool]:
-    """Requests that ended and that no agent has heard about, oldest first, now marked as told; and whether one ended
-    less than `settle` seconds ago and was left for the tool that may be waiting for it."""
-    ended = [d for d in reversed(all_()) if d.status != OPEN and not (root() / f"{d.id}.told").exists()]
-    fresh = [d for d in ended if time.time() - (d.at or d.expires) < settle]
-    return [d for d in ended if d not in fresh and told(d)], bool(fresh)
+def untold(seen: set[str], since: float, settle: float = 2.0) -> tuple[list[Decision], bool]:
+    """For one watcher: requests that ended and that it should print, oldest first; and whether one ended less than
+    `settle` seconds ago and was left for the tool that may be waiting for it. Every watcher running at the time
+    prints it (each may belong to the session that asked); one started later does not repeat it. `seen`: the ids this
+    watcher is done with, updated here. `since`: when it started."""
+    out, fresh = [], False
+    for d in reversed(all_()):
+        if d.unsettled or d.id in seen:
+            continue
+        at = d.at or d.expires
+        if time.time() - at < settle:
+            fresh = True
+            continue
+        seen.add(d.id)
+        try:
+            heard = (root() / f"{d.id}.told").read_text()
+        except FileNotFoundError:
+            heard = ""
+        if not heard or (heard == "watcher" and at >= since):
+            told(d, "watcher")
+            out.append(d)
+    return out, fresh
 
 
 def prune() -> None:
     for d in all_():
         if time.time() > d.expires + KEEP_SECONDS:
-            for ext in (".json", ".end.json", ".key", ".told"):
+            for ext in (".json", ".end.json", ".key", ".told", ".lock"):
                 (root() / f"{d.id}{ext}").unlink(missing_ok=True)
 
 
-def end(d: Decision, status: str, choice: str = "", note: str = "", by: str = "you", via: str = "") -> Decision:
+@contextlib.contextmanager
+def _settling(d: Decision, given: float | None = None):
+    """Held while a request is being ended. ValueError when it is not open any more. `given`: when a colleague
+    answered, so an answer that came in time still counts when it is read after the request expired."""
+    fd = os.open(root() / f"{d.id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        now = get(d.id)
+        if now.status != OPEN and not (now.unsettled and given is not None and given <= now.expires):
+            raise ValueError(f"This request is already {now.status}.")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _end(d: Decision, status: str, choice: str = "", note: str = "", by: str = "you", via: str = "") -> Decision:
+    if not _write(root() / f"{d.id}.end.json", {"status": status, "choice": choice, "note": clean(note).strip(),
+                                                "by": by, "via": via, "at": time.time()}, once=True):
+        raise ValueError(f"This request is already {get(d.id).status}.")
+    (root() / f"{d.id}.key").unlink(missing_ok=True)
+    return get(d.id)
+
+
+def end(d: Decision, status: str, choice: str = "", note: str = "", by: str = "you", via: str = "",
+        given: float | None = None) -> Decision:
     """Record how it ended; the first end wins. ValueError when it is not open any more."""
-    now = get(d.id)
-    if now.status == OPEN and _write(root() / f"{d.id}.end.json", {
-            "status": status, "choice": choice, "note": clean(note).strip(), "by": by, "via": via, "at": time.time()},
-            once=True):
-        (root() / f"{d.id}.key").unlink(missing_ok=True)
-        return get(d.id)
-    raise ValueError(f"This request is already {get(d.id).status}.")
+    with _settling(d, given):
+        return _end(d, status, choice, note, by, via)
+
+
+def _save_secret(d: Decision, value: str, given: float | None = None, **how) -> str:
+    """Write the value to the file and end the request, or neither. Returns what was saved, for people."""
+    with _settling(d, given):
+        said = f"to {d.save_to}. {secretfile.write(d.save_to, d.question, value)}".strip()
+        _end(d, ANSWERED, note=f"Saved {said}", **how)
+    return f"Saved {d.question} {said}"
 
 
 def answer(d: Decision, via: str, choice: str = "", note: str = "", declined: bool = False, secret: str = "") -> str:
@@ -220,11 +271,7 @@ def answer(d: Decision, via: str, choice: str = "", note: str = "", declined: bo
         end(d, DECLINED, note=note, via=via)
         return "Declined."
     if d.kind == "secret":
-        if get(d.id).status != OPEN:
-            raise ValueError(f"This request is already {get(d.id).status}.")
-        warning = secretfile.write(d.save_to, d.question, secret)
-        end(d, ANSWERED, note=f"Saved to {d.save_to}. {warning}".strip(), via=via)
-        return f"Saved {d.question} to {d.save_to}. {warning}".strip()
+        return _save_secret(d, secret, via=via)
     end(d, ANSWERED, choice, note, via=via)
     return f"Answered: {choice or one_line(note)}"
 
@@ -233,16 +280,19 @@ def answer(d: Decision, via: str, choice: str = "", note: str = "", declined: bo
 DECISION, SECRET, WITHDRAWS = agents.DECISION, agents.SECRET, agents.WITHDRAWS
 OPTION_RE = re.compile(r"^\[(\d)\] (.+?)( \(recommended\))?$")
 KEY_RE = re.compile(r"^key:([0-9a-f]{64})$", re.M)
-SECRET_HOW = "Answer with `gchat-mcp inbox`: it is encrypted on your machine for the agent that asked. Never paste it here."
+SECRET_HOW = ("Answer with `gchat-mcp inbox` (github.com/ajmalaksar25/gchat-mcp): it is encrypted on your machine for the "
+              "agent that asked. Never paste it here.")
+HOW = {"secret": SECRET_HOW, "choice": "Reply in this thread with a number.",
+       "text": "Reply in this thread: your next message there is the answer."}
+HOW_RE = re.compile(rf"^(?:{'|'.join(map(re.escape, HOW.values()))}) Open until (\d{{4}}-\d\d-\d\d \d\d:\d\d) UTC\.$")
 YES, TEXT, NO, SEALED = "✅ Decision: ", "✅ Answer", "🚫 Declined", "🔒 "
 
 
 def ask_text(d: Decision) -> str:
     parts = [d.question, d.context]
-    if d.kind == "secret":
-        parts.append(f"{SECRET_HOW}\nkey:{d.key}")
-    parts.append("\n".join(f"[{i}] {o}{' (recommended)' if o == d.recommended else ''}"
-                           for i, o in enumerate(d.options, 1)))
+    how = f"{HOW[d.kind]} Open until {datetime.fromtimestamp(d.expires, timezone.utc):%Y-%m-%d %H:%M} UTC."
+    parts.append("\n".join([how, *([f"key:{d.key}"] if d.kind == "secret" else []), *(
+        f"[{i}] {o}{' (recommended)' if o == d.recommended else ''}" for i, o in enumerate(d.options, 1))]))
     body = agents.compose(d.asked_by, "\n\n".join(p for p in parts if p), True)
     return body.replace(f" {agents.ASKS}\n", f" {SECRET if d.kind == 'secret' else DECISION}\n", 1)
 
@@ -252,9 +302,10 @@ def parse_ask(kind: str, text: str) -> dict:
     lines, options, rec = clean(text).strip().split("\n"), [], ""
     out = {"kind": "text"}
     if kind == SECRET:
-        if (m := KEY_RE.search(text)) and secretfile.NAME_RE.match(lines[0].strip()):
-            out = {"kind": "secret", "key": m[1]}
-            lines = [x for x in lines if not KEY_RE.match(x) and x.strip() != SECRET_HOW]
+        keys = KEY_RE.findall(text)
+        if len(keys) == 1 and secretfile.NAME_RE.match(lines[0].strip()):  # two keys: not ours, do not pick one
+            out = {"kind": "secret", "key": keys[0]}
+            lines = [x for x in lines if not KEY_RE.match(x)]
     elif kind == DECISION:
         while len(lines) > 1 and (m := OPTION_RE.match(lines[-1].strip())):
             options.insert(0, m[2])
@@ -262,6 +313,10 @@ def parse_ask(kind: str, text: str) -> dict:
             lines.pop()
         if len(options) > 1:
             out = {"kind": "choice", "options": options, "recommended": rec}
+    if len(lines) > 1 and (m := HOW_RE.match(lines[-1].strip())):
+        with contextlib.suppress(ValueError):  # not a real date
+            out["expires"] = datetime.strptime(m[1], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+            lines.pop()
     return {**out, "question": one_line(lines[0]), "context": "\n".join(lines[1:]).strip()}
 
 
@@ -295,10 +350,10 @@ def read_answer(d: Decision, text: str) -> dict | None:
         return {"status": ANSWERED, "note": rest, "via": via}
     pick = first.removeprefix(YES)
     m = re.match(r"^\[?(\d)[\].)]?(?: (.+))?$", pick)
-    for i, o in enumerate(d.options, 1):
-        if pick.casefold() == o.casefold() or (m and int(m[1]) == i and (not m[2] or m[2].casefold() == o.casefold())):
-            return {"status": ANSWERED, "choice": o, "note": rest, "via": via}
-    return None
+    fits = [o for i, o in enumerate(d.options, 1) if pick.casefold() == o.casefold()
+            or (m and int(m[1]) == i and (not m[2] or m[2].casefold() == o.casefold()))]
+    # "1" can be the first option and the text of another: then it says nothing
+    return {"status": ANSWERED, "choice": fits[0], "note": rest, "via": via} if len(fits) == 1 else None
 
 
 # --- Google Chat (imported late: it is most of the start-up time)
@@ -320,33 +375,55 @@ def send(d: Decision, space: str) -> Decision:
     if d.kind == "secret":
         private, d.key = secretfile.new_key()
     from . import chat
-    d.space, d.message = space, post(space, ask_text(d))["name"]
+    posted = post(space, ask_text(d))
+    d.space, d.message, d.thread = space, posted["name"], posted.get("thread", {}).get("name", "")
+    save(d, private)  # before anything else can fail: the question is out
+    if not d.thread:
+        with contextlib.suppress(chat.ApiError, OSError):  # `refresh` looks again
+            _find_thread(d)
+    return d
+
+
+def _find_thread(d: Decision) -> None:
+    from . import chat
     d.thread = chat.get(d.message, "messages.get").get("thread", {}).get("name", "")
-    return save(d, private)
+    _write(root() / f"{d.id}.json", {**json.loads((root() / f"{d.id}.json").read_text(encoding="utf-8")), "thread": d.thread})
 
 
 def refresh(d: Decision) -> list[str]:
-    """Look for a colleague's answer to a request sent from here and record it. Returns their other replies."""
-    from . import chat, targets
-    if d.status != OPEN or not d.space:
+    """Look for a colleague's answer to a request sent from here and record it; one that expired without an answer
+    is then settled as expired. Returns their other replies."""
+    from . import chat, fmt, targets
+    if not d.unsettled or not d.space:
         return []
-    me, others = chat.me_id(), []
+    if not d.thread:
+        _find_thread(d)
+    me, others, over = chat.me_id(), [], time.time() >= d.expires
     for m in reversed(chat.messages(d.space, "", d.thread, 100)[0]):  # oldest first
-        if m["name"] == d.message or targets.sender_is_me(m, me):
+        if m["name"] == d.message or targets.sender_is_me(m, me) or m.get("sender", {}).get("type") == "BOT":
             continue
-        a = read_answer(d, _text(m))
+        given = fmt.parse_ts(m["createTime"]).timestamp()
+        if given > d.expires:
+            break
+        a, by = read_answer(d, _text(m)), chat.who(m.get("sender", {}))
         if a and "sealed" in a:
             try:
                 value = secretfile.unseal((root() / f"{d.id}.key").read_text(), d.question, a["sealed"])
             except (ValueError, FileNotFoundError):
                 continue  # not for this request, or already settled by another process
-            warning = secretfile.write(d.save_to, d.question, value)
-            a = {"status": ANSWERED, "note": f"Saved to {d.save_to}. {warning}".strip(), "via": "chat"}
+            if get(d.id).unsettled:
+                _save_secret(d, value, given, by=by, via="chat")
+            return others
         if a:
+            if d.kind == "secret" and a["note"]:  # may hold the value, typed in the wrong place
+                a["note"] = "(a reason; open Chat to read it)"
             with contextlib.suppress(ValueError):  # another process recorded it first
-                end(d, by=chat.who(m.get("sender", {})), **a)
+                end(d, by=by, given=given, **a)
             return others
         others.append("(a reply; open Chat to read it)" if d.kind == "secret" else clean(_text(m)).strip())
+    if over:
+        with contextlib.suppress(ValueError):
+            _end(d, EXPIRED, by="")
     return others
 
 
@@ -360,10 +437,10 @@ def cancel(d: Decision) -> None:
 
 def _incoming(space: dict, m: dict, kind: str, agent: str, text: str) -> Decision:
     from . import chat, fmt
-    at = fmt.parse_ts(m["createTime"]).timestamp()
+    at, ask = fmt.parse_ts(m["createTime"]).timestamp(), parse_ask(kind, text)
     return Decision(id=m["name"], asked_by=f"{one_line(chat.who(m.get('sender', {})))} · {agent}", created=at,
-                    expires=at + 7 * 86400, space=space["name"], thread=m.get("thread", {}).get("name", ""),
-                    message=m["name"], **parse_ask(kind, text))
+                    space=space["name"], thread=m.get("thread", {}).get("name", ""), message=m["name"],
+                    **{**ask, "expires": min(ask.get("expires", at + 7 * 86400), at + 7 * 86400)})
 
 
 def _open_in(space: dict, msgs: list[dict], me: str) -> list[Decision]:
@@ -376,33 +453,39 @@ def _open_in(space: dict, msgs: list[dict], me: str) -> list[Decision]:
         if targets.sender_is_me(m, me):
             if held and (held[1].kind == "text" or read_answer(held[1], text)):
                 del waiting[thread]
-        elif msg and msg[1] in (agents.ASKS, DECISION, SECRET):
+        elif msg and msg[1] in (agents.ASKS, DECISION, SECRET) and m["sender"].get("type") != "BOT":
             waiting[thread] = (m["sender"]["name"], _incoming(space, m, msg[1], msg[0], msg[2]))
         elif msg and msg[1] == WITHDRAWS and held and held[0] == m["sender"]["name"]:
             del waiting[thread]
-    return [d for _, d in waiting.values()]
+    return [d for _, d in waiting.values() if time.time() < d.expires]
 
 
 class Incoming:
-    """Requests colleagues' agents sent me. Re-reads only conversations that moved since the last look."""
+    """Requests colleagues' agents sent me. Re-reads only conversations that moved since the last look. Only DMs: in a
+    group, or from a bot, it would not be clear who asks and whom."""
 
     def __init__(self):
+        self.unread = ""  # why a conversation could not be read in the last look
         self.seen: dict[str, tuple[str, list[Decision]]] = {}
 
     def scan(self) -> list[Decision]:
         from . import chat, fmt, state
         since = fmt.rfc3339(datetime.now(timezone.utc) - timedelta(days=DAYS))
-        me = chat.me_id()
+        me, self.unread = chat.me_id(), ""
         with state.store().transact(me) as st:
             settings = st["settings"]
         out = []
         for s in [s for s in chat.spaces()[0] if s.get("lastActiveTime", since) >= since][:SPACES]:
-            if state.space_pref(settings, s["name"]) == "mute":
+            if s.get("spaceType") != "DIRECT_MESSAGE" or state.space_pref(settings, s["name"]) == "mute":
                 continue
             active = s.get("lastActiveTime", "")
             if self.seen.get(s["name"], (None,))[0] != active:
-                self.seen[s["name"]] = (active, _open_in(s, chat.messages(s["name"], since, cap=PER_SPACE)[0], me))
-            out += self.seen[s["name"]][1]
+                try:
+                    self.seen[s["name"]] = (active, _open_in(s, chat.messages(s["name"], since, cap=PER_SPACE)[0], me))
+                except (chat.ApiError, OSError) as e:  # tried again next time; the others still show
+                    self.unread = f"One conversation could not be read: {one_line(str(e))}"
+                    continue
+            out += [d for d in self.seen[s["name"]][1] if time.time() < d.expires]
         return sorted(out, key=lambda d: d.created, reverse=True)
 
     def forget(self, d: Decision) -> None:
@@ -418,7 +501,7 @@ def load_incoming(message: str) -> tuple[Decision, list[dict]]:
     for d in _open_in(space, msgs, chat.me_id()):
         if d.id == message:
             return d, msgs[::-1]
-    raise ValueError("This request is already settled.")
+    raise ValueError("This request is already settled or expired.")
 
 
 def _answer_chat(d: Decision, choice: str, note: str, declined: bool, secret: str) -> str:
@@ -456,17 +539,20 @@ def inbox_is_open() -> bool:
         os.close(fd)
 
 
-RUNDLL = "/mnt/c/Windows/System32/rundll32.exe"
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
 
 def browser_command() -> list[str]:
-    """How to open a URL in a browser the user can see; [] when there is none (SSH, headless, switched off)."""
+    """How to open a page in a browser the user can see; [] when there is none (SSH, headless, switched off).
+
+    The address is a password for the page and every user of a computer can read command lines, so it is not an
+    argument: macOS and Windows get it on standard input, and `xdg-open` gets a private file that leads there."""
     if os.environ.get("GCHAT_MCP_PAGE", "").lower() == "off" or os.environ.get("SSH_CONNECTION"):
         return []
     if sys.platform == "darwin":
-        return ["open"]
-    if secretfile.is_wsl() and os.path.exists(RUNDLL):
-        return [RUNDLL, "url.dll,FileProtocolHandler"]
+        return ["osascript", "-"]
+    if secretfile.is_wsl() and os.path.exists(POWERSHELL):
+        return [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Process ([Console]::In.ReadLine())"]
     if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
         return ["xdg-open"]
     return []
@@ -476,6 +562,7 @@ def open_page(d: Decision) -> bool:
     """Start the one-off page for this request in its own small process, unless one is already open."""
     if not browser_command():
         return False
-    subprocess.Popen([sys.executable, "-m", "gchat_mcp.cli", "page", d.id], start_new_session=True,
+    # -P: without it Python would import from the current folder first, which is often someone's project
+    subprocess.Popen([sys.executable, "-P", "-m", "gchat_mcp.cli", "page", d.id], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True

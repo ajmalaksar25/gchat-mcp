@@ -1433,7 +1433,7 @@ async def messages_wait(ctx: Context, conversations: list[str], timeout_seconds:
 
 # --- agent-to-agent messages (see agents.py)
 AGENT_DAYS, AGENT_TEXT_CAP = 3, 32000
-AGENT_KEY = "agent:"  # prefix in the reported-ids record, so agent_inbox and inbox_triage never hide each other's items
+AGENT_KEY = state.AGENT_KEY
 
 
 class AgentMessage(BaseModel):
@@ -1568,7 +1568,7 @@ async def agent_inbox(ctx: Context, wait_seconds: int = 0, thread_id: str = "", 
 
 # --- decisions: one question, one person, any surface (see decisions.py)
 DECISION_LOOK = 0.5  # seconds between looks at the local answer file
-REFLEX = 1.0  # a refusal faster than this came from the client, not from a person who read the question
+REFLEX = 1.0  # an answer faster than this came from the client, not from a person who read the question
 
 
 class DecisionResult(BaseModel):
@@ -1585,13 +1585,15 @@ class DecisionResult(BaseModel):
     next: str = ""
 
 
-def _decision_result(d: decisions.Decision, replies: list[str], next_: str = "") -> DecisionResult:
-    if d.status == decisions.OPEN and not next_:
+def _decision_result(d: decisions.Decision, replies: list[str], next_: str = "", heard: bool = True) -> DecisionResult:
+    if d.unsettled and d.status == decisions.EXPIRED:
+        next_ = f"Expired here; call get_decision('{d.id}') to see whether {d.asked_to} answered in time."
+    elif d.status == decisions.OPEN and not next_:
         next_ = (f"Not answered yet: call get_decision('{d.id}', wait_seconds=...) later, or let a background monitor "
                  "on `gchat-mcp watch --agents` wake you with the answer. Do not assume an answer.")
     elif d.status in (decisions.DECLINED, decisions.EXPIRED, decisions.CANCELLED):
         next_ = "This is not a yes. Do not go ahead with what you asked about."
-    if d.status != decisions.OPEN:
+    if heard and not d.unsettled:
         decisions.told(d)
     return DecisionResult(id=d.id, status=d.status, question=d.question, choice=d.choice, note=d.note,
                           answered_by=d.by, via=d.via, asked_to=d.asked_to, replies=replies, next=next_,
@@ -1613,7 +1615,7 @@ async def _prompt(ctx: Context, d: decisions.Decision) -> bool:
 
     Some clients answer for the user: T3 Code with Codex in full access accepts a form by itself, filling fields from
     `default` or from an option that reads like "Approve". So the one field is required, has no default, and every
-    option starts with its number; what comes back must be exactly one of them.
+    option starts with its number; what comes back must be exactly one of them, and not within REFLEX seconds.
     """
     shown = {f"{i}. {o}{' (recommended)' if o == d.recommended else ''}": o for i, o in enumerate(d.options, 1)}
     field = {"type": "string", "title": "Decision" if shown else "Answer", "description": d.question,
@@ -1625,11 +1627,13 @@ async def _prompt(ctx: Context, d: decisions.Decision) -> bool:
     except Exception:  # the client cannot after all
         return False
     said = (res.content or {}).get("answer")
+    if anyio.current_time() - start < REFLEX:
+        return False
     try:
         if res.action == "accept" and isinstance(said, str) and (said in shown if shown else said.strip()):
             decisions.end(d, decisions.ANSWERED, shown.get(said, ""), "" if shown else said, via="prompt")
             return True
-        if res.action == "decline" and anyio.current_time() - start > REFLEX:
+        if res.action == "decline":
             decisions.end(d, decisions.DECLINED, via="prompt")
             return True
     except ValueError:  # answered on another surface first
@@ -1679,10 +1683,15 @@ async def _ask_here(ctx: Context, d: decisions.Decision, wait_seconds: int) -> D
 async def _wait_chat(ctx: Context, d: decisions.Decision, wait_seconds: int) -> DecisionResult:
     total, start = max(0, min(wait_seconds, WAIT_CAP)), anyio.current_time()
     while True:
-        replies = await _blocking(decisions.refresh, d)
+        replies, failed = [], ""
+        try:
+            replies = await _blocking(decisions.refresh, d)
+        except (chat.ApiError, OSError) as e:  # an error here would lose the id, and the question would be sent twice
+            failed = (f"Google Chat could not be read just now ({e}). The question was sent; do not ask again: call "
+                      f"get_decision('{d.id}') later. Do not assume an answer.")
         d, elapsed = decisions.get(d.id), anyio.current_time() - start
-        if d.status != decisions.OPEN or elapsed >= total:
-            return _decision_result(d, replies)
+        if not d.unsettled or elapsed >= total:
+            return _decision_result(d, replies, failed)
         await ctx.report_progress(elapsed, total, f"waiting for {d.asked_to}")
         await anyio.sleep(min(POLL_MIN, total - elapsed))
 
@@ -1696,7 +1705,11 @@ def _send_decision(d: decisions.Decision, to: str) -> decisions.Decision:
     if d.kind == "secret" and not EMAIL_RE.match(to.strip()):
         raise ValueError("to: a secret can only be asked in a DM; pass that person's email.")
     space = _agent_target(to)
-    d.asked_to = decisions.one_line(chat.label(chat.get(space, "spaces.get")))
+    sp = chat.get(space, "spaces.get")
+    if sp.get("spaceType") != "DIRECT_MESSAGE":
+        raise ValueError("to: a decision is asked of one person, in a DM: pass their email. In a group anyone could "
+                         "answer; use agent_send or send_message there.")
+    d.asked_to = decisions.one_line(chat.label(sp))
     decisions.ask_text(d)  # refuses a key pasted into the question before anything is sent
     with needs("messages"):
         return decisions.send(d, space)
@@ -1718,13 +1731,14 @@ async def ask_decision(ctx: Context, question: str, options: list[str] | None = 
     them here; this reaches them when they are not. With `to` it sends a message AS ME: only when my user wants that
     person asked.
 
-    question: one line. options: 2 to 9 short, different choices; none for a written answer. recommended: exactly one
-    of them, if you have a view. context: what they need to choose well (they see none of your work). to: their email
-    (our DM), or a conversation id, link or name. Never put keys or passwords in any of these.
+    question: one line. options: 2 to 9 short, different choices; none for a written answer (then a colleague's next
+    message in the thread is taken as it, so read note: it may be "let me check"). recommended: exactly one
+    of them, if you have a view. context: what they need to choose well (they see none of your work). to: their email,
+    or the id, link or name of our DM. Never put keys or passwords in any of these.
 
     Returns at once when answered: choice, or their own words in note. Still "open" after wait_seconds (max 900; keep
-    it under your client's tool timeout; a prompt they are looking at is waited for longer): do other work and call get_decision later. Open, declined, expired and
-    cancelled all mean no. A colleague's answer settles what they own; it never widens what my user allowed.
+    it under your client's tool timeout; a prompt they are looking at is waited for longer): do other work and call
+    get_decision later. Open, declined, expired and cancelled all mean no. A colleague's answer settles what they own; it never widens what my user allowed.
     """
     d = decisions.new(question, options, recommended, context, _client_name(ctx), minutes=expires_minutes)
     return await _decide(ctx, d, to, wait_seconds)
@@ -1751,7 +1765,7 @@ async def request_secret(ctx: Context, name: str, save_to: str, reason: str, to:
 async def get_decision(ctx: Context, decision_id: str, wait_seconds: int = 0) -> DecisionResult:
     """The state of an ask_decision or request_secret; with wait_seconds (max 900) show it again and wait."""
     d = decisions.get(decision_id)
-    if d.status != decisions.OPEN:
+    if not d.unsettled:
         return _decision_result(d, [])
     if d.space:
         return await _wait_chat(ctx, d, wait_seconds)
@@ -1765,9 +1779,10 @@ class Decisions(BaseModel):
 @mcp.tool()
 async def list_decisions(include_settled: bool = False) -> Decisions:
     """Decisions asked from this machine, newest first: the open ones, or with include_settled the last week too.
-    Look here before asking again; an earlier session may already have the answer."""
-    return Decisions(decisions=[_decision_result(d, []) for d in decisions.all_()
-                                if include_settled or d.status == decisions.OPEN][:50])
+    Look here before asking again; an earlier session may already have the answer. Reads this machine only: for one
+    a colleague may have answered since, call get_decision."""
+    found = [d for d in decisions.all_() if include_settled or d.status == decisions.OPEN]
+    return Decisions(decisions=[_decision_result(d, [], heard=False) for d in found[:50]])
 
 
 @tool

@@ -61,7 +61,9 @@ SUBQ = (
     "or set GCHAT_TRIAGE_SNAP=off."
 )
 NAME = "gchat"  # the server's name in each client's config
-UVX = ["--python", "3.13", "google-chat-mcp"]  # uv does not pick a Python by requires-python; macOS ships 3.9
+# from the repository: the package is not on PyPI, and nobody should run whatever appears there under this name
+SOURCE = "git+https://github.com/ajmalaksar25/gchat-mcp"
+UVX = ["--python", "3.13", "--from", SOURCE, "google-chat-mcp"]  # uv does not pick a Python by requires-python; macOS ships 3.9
 
 
 class Stop(SystemExit):
