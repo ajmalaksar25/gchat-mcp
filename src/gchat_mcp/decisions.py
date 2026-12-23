@@ -453,7 +453,7 @@ def _find(d: Decision) -> bool:
         return {**got, "context": one_line(got["context"])}
     me, want = chat.me_id(), asked(agents.parse(ask_text(d)))
     since = fmt.rfc3339(datetime.fromtimestamp(d.created - 300, timezone.utc))  # the clocks may differ
-    for m in chat.messages(d.space, since, cap=PER_SPACE)[0]:
+    for m in chat.messages(d.space, since, cap=3000)[0]:
         msg = agents.parse(_text(m))
         if msg and targets.sender_is_me(m, me) and asked(msg) == want:
             d.message, d.thread = m["name"], m.get("thread", {}).get("name", "")
