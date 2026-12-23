@@ -65,19 +65,20 @@ def approved(session: str, tool_name: str) -> bool:
     return tool_name in _load(session)["approved"]
 
 
-def mark_asked(session: str, tool_name: str) -> None:
-    """This hook is about to ask for `tool_name` in this session; PostToolUse turns that into an approval."""
+def mark_asked(session: str, tool_name: str, call: str = "") -> None:
+    """This hook is about to ask for this call; PostToolUse of the same call turns that into an approval."""
     d = _load(session)
-    d["pending"].add(tool_name)
+    d["pending"].add(f"{tool_name} {call}".strip())
     _save(session, d)
 
 
-def remember(session: str, tool_name: str) -> None:
+def remember(session: str, tool_name: str, call: str = "") -> None:
     """The call ran. It counts as a session approval only when this hook asked for it (bypassPermissions);
     a call that ran without the hook asking (another mode, an allow rule) approves nothing."""
     d = _load(session)
-    if tool_name in d["pending"]:
-        d["pending"].discard(tool_name)
+    asked = f"{tool_name} {call}".strip()
+    if asked in d["pending"]:
+        d["pending"].discard(asked)
         d["approved"].add(tool_name)
         _save(session, d)
 
@@ -182,9 +183,10 @@ def reason(tool: str, a: dict) -> str:
 event = json.load(sys.stdin)
 tool = str(event.get("tool_name", "")).rsplit("__", 1)[-1]
 session, tool_name = str(event.get("session_id", "")), str(event.get("tool_name", ""))
+call = str(event.get("tool_use_id") or "")  # so a refused call never counts as approved when a later one runs
 if event.get("hook_event_name") == "PostToolUse":
     if ASK == "session" and tool not in ALWAYS_ASK and session:
-        remember(session, tool_name)
+        remember(session, tool_name, call)
     sys.exit(0)
 tool_input = dict(event.get("tool_input") or {})
 if tool in ("ask_decision", "request_secret") and not str(tool_input.get("to") or "").strip():
@@ -212,7 +214,7 @@ if changed:
 decision = decide(event, tool, changed)
 if (decision == "ask" and ASK == "session" and tool not in ALWAYS_ASK and session
         and event.get("permission_mode") == "bypassPermissions"):
-    mark_asked(session, tool_name)
+    mark_asked(session, tool_name, call)
 if decision:
     shown = {**tool_input, "path": str(event["tool_input"].get("path"))} if tool == "send_file" else tool_input
     why = reason(tool, shown)

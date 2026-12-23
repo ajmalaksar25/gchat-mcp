@@ -53,6 +53,7 @@ class Agents:
         self.seen: dict[str, str] = {}
         self.notes: set[str] = set()
         self.stamp, self.done, self.since = -1, set(), time.time()
+        decisions.prune()
         self.printed: set[str] = set()  # message ids, so the chats and the inbox do not print them again
 
     def ended(self, always: bool = False) -> list[dict]:
@@ -70,16 +71,13 @@ class Agents:
     def poll(self) -> tuple[list[dict], Exception | None]:
         """One look at Chat. A request whose thread cannot be read does not silence the rest."""
         error, out, notes = None, [], []
-        for d in decisions.all_():
-            if d.unsettled and d.space:
-                try:
-                    decisions.refresh(d)
-                except auth.AuthError:
-                    raise
-                except ValueError as e:  # something on this computer, such as a folder that is gone; Chat is fine
-                    notes.append(f"{d.id} ({d.question}): {e}")
-                except Exception as e:
-                    error = e
+        for d, _, e in server._fan(decisions.refresh, [d for d in decisions.all_() if d.unsettled and d.space]):
+            if isinstance(e, auth.AuthError):
+                raise e
+            if isinstance(e, ValueError):  # on this computer, such as a folder that is gone; Chat is fine
+                notes.append(f"{d.id} ({d.question}): {e}")
+            elif e:
+                error = e
         messages, more = server._agent_new(server._since("", server.AGENT_DAYS), self.seen)
         notes += more
         for a in messages:
@@ -120,7 +118,16 @@ async def run(only: set[str], poll: int, since: str = "", min_age: int = 0, poll
         n += 1
         errors = []
         try:  # the sources fail independently: one that cannot be read never silences the others
-            if ag:
+            if ag and f and not f.resolved:
+                try:  # a wrong name stops the watcher, so before anything is read and counted as told
+                    await _in_thread(f.resolve)
+                except (auth.AuthError, follow.NoMatch):
+                    raise
+                except Exception as e:
+                    errors.append(e)
+            if ag and not errors:
+                for e in ag.ended(always=True):  # local, so before anything that may wait for Chat
+                    emit(e, out)
                 try:
                     events, err = await _in_thread(ag.poll)
                     for e in events:

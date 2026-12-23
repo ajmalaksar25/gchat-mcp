@@ -1455,6 +1455,8 @@ class AgentInbox(BaseModel):
 def _agent_target(to: str) -> str:
     """The conversation for an email (the DM with that person), a conversation id, a link or a name."""
     to = to.strip()
+    if not to:
+        raise ValueError("to: say who: an email, or a conversation id, link or name.")
     if not EMAIL_RE.match(to):
         return follow.resolve([to])[0]
     try:
@@ -1529,7 +1531,7 @@ def _agent_new(since: datetime, seen: dict[str, str]) -> tuple[list[AgentMessage
         seen[s["name"]] = s.get("lastActiveTime", "")
         if res[1]:
             notes.append(f"{s['name']}: only the newest {MAX_PER_SPACE} messages were checked.")
-        found += [(s["name"], m) for m in res[0] if not targets.sender_is_me(m, me)
+        found += [(s["name"], m) for m in res[0] if not targets.sender_is_me(m, me) and m["sender"].get("type") != "BOT"
                   and agents.parse(m.get("formattedText") or m.get("text", ""))]
     found.sort(key=lambda sm: fmt.parse_ts(sm[1]["createTime"]))
     out = [(m["name"], _agent_message(s, m)) for s, m in found]  # built first: once recorded, nothing may fail
@@ -1587,7 +1589,8 @@ class DecisionResult(BaseModel):
 
 def _decision_result(d: decisions.Decision, replies: list[str], next_: str = "", heard: bool = True) -> DecisionResult:
     if d.unsettled and d.status == decisions.EXPIRED:
-        next_ = f"Expired here; call get_decision('{d.id}') to see whether {d.asked_to} answered in time."
+        next_ = "Not a yes so far. " + (
+            next_ or f"Expired here; call get_decision('{d.id}') to see whether {d.asked_to} answered in time.")
     elif d.status == decisions.OPEN and not next_:
         next_ = (f"Not answered yet: call get_decision('{d.id}', wait_seconds=...) later, or let a background monitor "
                  "on `gchat-mcp watch --agents` wake you with the answer. Do not assume an answer.")
@@ -1689,6 +1692,8 @@ async def _wait_chat(ctx: Context, d: decisions.Decision, wait_seconds: int) -> 
         except (chat.ApiError, OSError) as e:  # an error here would lose the id, and the question would be sent twice
             failed = (f"Google Chat could not be read just now ({e}). The question was sent; do not ask again: call "
                       f"get_decision('{d.id}') later. Do not assume an answer.")
+        except ValueError as e:  # on this computer: the file or folder, or a conversation that is gone
+            failed = f"{e} The question was sent and is not settled: do not ask again. Fix that, then call get_decision('{d.id}')."
         d, elapsed = decisions.get(d.id), anyio.current_time() - start
         if not d.unsettled or elapsed >= total:
             return _decision_result(d, replies, failed)
@@ -1706,7 +1711,7 @@ def _send_decision(d: decisions.Decision, to: str) -> decisions.Decision:
         raise ValueError("to: a secret can only be asked in a DM; pass that person's email.")
     space = _agent_target(to)
     sp = chat.get(space, "spaces.get")
-    if sp.get("spaceType") != "DIRECT_MESSAGE":
+    if not decisions.is_dm(sp):
         raise ValueError("to: a decision is asked of one person, in a DM: pass their email. In a group anyone could "
                          "answer; use agent_send or send_message there.")
     d.asked_to = decisions.one_line(chat.label(sp))
@@ -1789,9 +1794,10 @@ async def list_decisions(include_settled: bool = False) -> Decisions:
 def cancel_decision(decision_id: str) -> str:
     """Withdraw an open decision that is no longer needed. A colleague is told so in the same Chat thread."""
     d = decisions.get(decision_id)
-    decisions.cancel(d)
+    sent = decisions.cancel(d)
     decisions.told(d)
-    return f"Cancelled {d.id}: {d.question}"
+    done = f"Cancelled {d.id}: {d.question}"
+    return _verified(done, lambda: chat.get(sent, "messages.get") and f"{done}. {d.asked_to} was told.") if sent else done
 
 
 @mcp.resource(INBOX_URI, name="needs-reply", mime_type="application/json",
@@ -1842,8 +1848,9 @@ def inbox_settings(quiet_hours: str = "", timezone_name: str = "", mute: list[st
         if footer is not None:
             s["footer"] = footer_mod.clean(footer)
         if forget_reported:
-            st["reported"] = {}
-        out = dict(s, reported_triggers=len(st["reported"]))
+            for k in state.triggers(st):
+                del st["reported"][k]
+        out = dict(s, reported_triggers=len(state.triggers(st)))
     q = state.quiet_until(out, datetime.now(timezone.utc))
     prefs = "; ".join(f"{k} {v}" for k, v in sorted(out["spaces"].items())) or "none"
     stored_footer = out.get("footer") or "off"

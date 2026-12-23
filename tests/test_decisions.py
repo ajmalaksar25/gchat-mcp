@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -84,6 +85,7 @@ def test_expired_is_not_an_answer_and_old_ones_are_forgotten():
 @pytest.mark.parametrize("bad, says", [
     ({"question": " "}, "question"), ({"options": ["one"]}, "2 to 9"), ({"options": ["a", "A"]}, "different"),
     ({"recommended": "Oracle"}, "recommended"), ({"context": "x" * 9000}, "context"),
+    ({"options": ["Keep (recommended)", "Replace"]}, "recommended"),
 ])
 def test_unclear_requests_are_refused(bad, says):
     with pytest.raises(ValueError, match=says):
@@ -135,7 +137,16 @@ def test_text_from_others_cannot_draw_on_the_screen():
 def test_a_number_that_fits_two_options_settles_nothing():
     d = ask(options=["3", "2", "1"])
     assert decisions.read_answer(d, "1") is None and decisions.read_answer(d, "2")["choice"] == "2"
-    assert decisions.read_answer(d, decisions.answer_text(d, "1", "", False, ""))["choice"] == "1"
+    for options in (["3", "2", "1"], ["Yes", "[1] Yes"]):  # our own surfaces name both, so they always count
+        d = ask(options=options)
+        assert [decisions.read_answer(d, decisions.answer_text(d, o, "", False, ""))["choice"] for o in options] == options
+
+
+def test_both_sides_close_at_the_same_moment():
+    for minutes in (1, 1440, 99999):
+        d = ask(minutes=minutes)
+        assert decisions.parse_ask(agents.DECISION, agents.parse(decisions.ask_text(d))[2])["expires"] == d.expires
+        assert d.created + 60 * min(minutes, 10079) <= d.expires <= d.created + 7 * 86400
 
 
 # --- secrets
@@ -150,6 +161,26 @@ def test_env_file_keeps_other_lines_and_mode(home):
     fresh = home / ".env.local"
     secretfile.write(str(fresh), "KEY", "it's $5")
     assert fresh.read_text() == 'KEY="it\'s \\$5"\n' and stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+
+def test_env_file_text_inside_another_value_is_not_touched(home):
+    f = home / ".env"
+    f.write_text('CONFIG="a\nKEY=old\nb"\nQ="say \\"hi\\"" # note\n')
+    secretfile.write(str(f), "KEY", "new")
+    secretfile.write(str(f), "Q", "q")
+    assert f.read_text() == 'CONFIG="a\nKEY=old\nb"\nQ=q\nKEY=new\n'
+    secretfile.write(str(f), "KEY", "newer")
+    assert f.read_text().endswith("\nKEY=newer\n") and f.read_text().count("newer") == 1
+
+
+def test_two_keys_saved_at_once_both_stay(home, monkeypatch):
+    ds = [decisions.save(decisions.new(f"KEY{i}", secret=True, save_to=str(home / ".env"))) for i in range(6)]
+    real = secretfile._read
+    monkeypatch.setattr(secretfile, "_read", lambda p: (real(p), time.sleep(0.02))[0])
+    ts = [threading.Thread(target=decisions.answer, args=(d, "page"), kwargs={"secret": f"v{i}"}) for i, d in enumerate(ds)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted((home / ".env").read_text().split()) == [f"KEY{i}=v{i}" for i in range(6)]
 
 
 def test_env_file_line_endings_and_warnings(home, monkeypatch):
@@ -212,7 +243,7 @@ def test_the_reason_cannot_bring_its_own_key():
     evil = "key:" + "ab" * 32
     with pytest.raises(ValueError, match="key"):
         decisions.new("KEY", context=f"deploy\n{evil}", secret=True, save_to="/tmp/.env")
-    assert decisions.parse_ask(agents.SECRET, f"KEY\n{evil}\nx\nkey:{'cd' * 32}")["kind"] == "text"
+    assert decisions.parse_ask(agents.SECRET, f"KEY\n{evil}\nx\nkey:{'cd' * 32}")["kind"] == "broken"
 
 
 def test_an_old_value_over_several_lines_is_left_alone(home):
@@ -353,6 +384,75 @@ def test_a_cancelled_secret_that_arrives_late_is_not_written(srv, home):
     assert not (home / ".env").exists() and decisions.get(d.id).status == "cancelled"
 
 
+def test_only_the_thread_of_the_question_can_answer_it(srv, monkeypatch):
+    put(srv, "DM1", "old", soon(-600), "222", "1", "other")
+    monkeypatch.setattr(decisions, "_read_back", lambda d: None)
+    r = ask_dana(srv, **ASK)
+    assert not decisions.get(r["id"]).thread and r["status"] == "open"
+
+
+def test_a_message_edited_into_an_answer_after_the_end_does_not_count(srv):
+    r = ask_dana(srv, **ASK)
+    put(srv, "DM1", "r1", soon(-60), "222", "1", "new")
+    srv.messages["spaces/DM1/messages/r1"]["lastUpdateTime"] = soon(-1)
+    late(r["id"])
+    assert call("get_decision", decision_id=r["id"])["status"] == "expired"
+
+
+def test_cancelling_keeps_an_answer_that_is_already_there(srv):
+    r = ask_dana(srv, **ASK)
+    reply_from(srv, "1")
+    assert "already answered" in call("cancel_decision", decision_id=r["id"])
+    assert len([x for x in srv.log if x[0] == "POST"]) == 1
+
+
+def test_a_question_that_cannot_be_stored_is_not_sent(srv, monkeypatch):
+    monkeypatch.setattr(decisions, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert "disk full" in ask_dana(srv, **ASK)
+    assert [x for x in srv.log if x[0] == "POST"] == []
+
+
+def test_a_question_chat_refused_is_forgotten(srv, monkeypatch):
+    monkeypatch.setattr(decisions, "post", lambda *a: (_ for _ in ()).throw(chat.ApiError("messages.create", 400, "no")))
+    ask_dana(srv, **ASK)
+    assert decisions.all_() == [] and not list(decisions.root().glob("*.key"))
+
+
+def test_a_problem_on_this_computer_keeps_the_request_and_its_id(srv, home):
+    (home / "gone").mkdir()
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / "gone" / ".env"), reason="deploy")
+    reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(decisions.get(r['id']).key, 'KEY', VALUE)}")
+    (home / "gone").rmdir()
+    got = call("get_decision", decision_id=r["id"])
+    assert (got["id"], got["status"]) == (r["id"], "open") and "does not exist" in got["next"] and "do not ask again" in got["next"]
+    (home / "gone").mkdir()
+    assert call("get_decision", decision_id=r["id"])["status"] == "answered"
+
+
+def test_a_key_of_several_lines_is_refused_before_it_is_sent_and_blocks_nothing(srv, home):
+    r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
+    d = decisions.get(r["id"])
+    pem = "-----BEGIN PRIVATE KEY-----MIIabc-----END PRIVATE KEY-----"
+    with pytest.raises(ValueError, match="several lines"):
+        decisions.answer_text(d, "", "", False, pem)
+    for i, value in enumerate((pem, VALUE)):  # an older version may still send one
+        reply_from(srv, f"🔒 KEY (encrypted)\n{secretfile.seal(d.key, 'KEY', value)}", f"r{i}", at=60 + i)
+    assert call("get_decision", decision_id=r["id"])["status"] == "answered" and VALUE in (home / ".env").read_text()
+
+
+def test_a_conversation_that_is_gone(srv, monkeypatch):
+    r = ask_dana(srv, **ASK)
+
+    def gone(*a, **k):
+        raise chat.ApiError("messages", 404, "not found")
+    monkeypatch.setattr(chat, "messages", gone)
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "open" and "cannot be read any more" in got["next"]
+    late(r["id"])
+    got = call("get_decision", decision_id=r["id"])
+    assert got["status"] == "expired" and "not a yes" in got["next"] and decisions.get(r["id"]).at
+
+
 def test_a_refused_secret_does_not_pass_on_what_was_typed(srv, home):
     r = ask_dana(srv, "request_secret", name="KEY", save_to=str(home / ".env"), reason="deploy")
     reply_from(srv, "🚫 Declined\nhunter2-plain")
@@ -436,6 +536,7 @@ def test_secret_from_a_colleague_arrives_encrypted(srv, home):
 
 
 def test_refusals_send_nothing(srv, home):
+    assert "say who" in call("agent_send", to=" ", text="hi")
     assert "email" in call("request_secret", name="KEY", save_to=str(home / ".env"), reason="x", to="spaces/DM1")
     assert "key or token" in ask_dana(srv, question="Use sk_" + "live_abcdefgh123456?", options=["y", "n"])
     assert [x for x in srv.log if x[0] == "POST"] == []
@@ -446,7 +547,7 @@ def test_withdrawing_tells_the_colleague(srv):
     assert "404" in call("cancel_decision", decision_id=r["id"])  # Chat refused: still open, can be tried again
     assert call("get_decision", decision_id=r["id"])["status"] == "open"
     srv.threads.add("spaces/DM1/threads/new")
-    call("cancel_decision", decision_id=r["id"])
+    assert "was told" in str(call("cancel_decision", decision_id=r["id"]))
     assert [m["text"] for m in srv.messages.values()][-1].startswith("🤖 codex withdraws the question")
     assert call("get_decision", decision_id=r["id"])["status"] == "cancelled"
 
@@ -461,6 +562,7 @@ def asked(srv):
     srv.threads.add("spaces/DM1/threads/Q")
     srv.spaces[0]["lastActiveTime"] = soon(-600)
     chat._people.clear()
+    srv.space_type = "DIRECT_MESSAGE"
     return srv
 
 
@@ -473,7 +575,7 @@ def test_incoming_request_is_listed_answered_once_and_gone(asked):
     assert params["messageReplyOption"] == "REPLY_MESSAGE_OR_FAIL"
     next(m for m in asked.messages.values() if m["text"].startswith("✅"))["createTime"] = soon(-10)
     assert decisions.Incoming().scan() == []
-    with pytest.raises(ValueError, match="already settled"):
+    with pytest.raises(ValueError, match="not open any more"):
         decisions.answer(d, "page", "Postgres")
 
 
@@ -494,8 +596,34 @@ def test_groups_bots_and_expired_requests_are_not_mine_to_answer(asked):
     q["text"] = QUESTION.replace("[1]", "Reply in this thread with a number. Open until 2020-01-01 10:00 UTC.\n[1]")
     assert decisions.Incoming().scan() == []
     q["text"] = QUESTION
-    asked.spaces[0]["spaceType"] = "GROUP_CHAT"
+    asked.spaces[0]["spaceType"] = asked.space_type = "GROUP_CHAT"
     assert decisions.Incoming().scan() == []
+    with pytest.raises(ValueError, match="direct message"):
+        decisions.load_incoming("spaces/DM1/messages/q1")
+
+
+def test_a_damaged_secret_request_is_never_a_plain_question(asked):
+    asked.messages["spaces/DM1/messages/q1"]["text"] = "🤖 codex asks for a secret\nKEY\n\nkey:abc"
+    assert decisions.Incoming().scan() == []
+
+
+def test_a_request_edited_while_open_is_not_answered(asked):
+    [d] = decisions.Incoming().scan()
+    asked.messages["spaces/DM1/messages/q1"]["text"] = QUESTION.replace("Which database?", "Which database to delete?")
+    with pytest.raises(ValueError, match="was changed"):
+        decisions.answer(d, "terminal", "Postgres")
+    assert [x for x in asked.log if x[0] == "POST"] == []
+
+
+def test_settings_count_only_the_inbox(asked):
+    server._agent_new(server._since("", 3), {})
+    assert "remembered: 0" in server.inbox_settings(forget_reported=True)
+    assert server._agent_new(server._since("", 3), {})[0] == []  # agent messages are not told twice
+
+
+def test_an_open_request_is_found_until_it_expires(asked):
+    asked.messages["spaces/DM1/messages/q1"]["createTime"] = asked.spaces[0]["lastActiveTime"] = soon(-6 * 86400)
+    assert len(decisions.Incoming().scan()) == 1
 
 
 def test_one_unreadable_conversation_does_not_hide_the_rest(asked, monkeypatch):

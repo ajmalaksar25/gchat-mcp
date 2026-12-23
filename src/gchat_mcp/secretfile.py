@@ -3,11 +3,12 @@ import base64
 import fnmatch
 import os
 import re
+import secrets
 import subprocess
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
-FILE_NAMES = (".env", ".env.*", "*.env")
+FILE_NAMES = (".env", ".env.*")  # the names send_file refuses to upload (safefile)
 SHARED = (".example", ".sample", ".template", ".dist", ".defaults")  # copies meant to be committed
 
 
@@ -26,7 +27,7 @@ def target(path: str) -> Path:
     if not p.is_absolute():
         raise ValueError(f"save_to must be a full path, got {path!r}.")
     if not any(fnmatch.fnmatch(p.name, pat) for pat in FILE_NAMES):
-        raise ValueError(f"save_to must be a .env file (.env, .env.local, app.env), got {p.name!r}.")
+        raise ValueError(f"save_to must be a .env file (.env, .env.local), got {p.name!r}.")
     if p.name.endswith(SHARED):
         raise ValueError(f"save_to must not be {p.name}: such files are shared; use the real .env file.")
     if p.is_symlink() or (p.exists() and not p.is_file()):
@@ -36,8 +37,24 @@ def target(path: str) -> Path:
     return p
 
 
-def _line(name: str) -> re.Pattern:
-    return re.compile(rf"^([ \t]*(?:export[ \t]+)?){name}[ \t]*=([^\r\n]*)", re.M)
+ASSIGN_RE = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*=[ \t]*")
+QUOTED_RE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'|`[^`]*`", re.S)
+
+
+def _values(text: str, name: str) -> list[tuple[int, int]]:
+    """Where NAME's values stand (after the `=`, to the end of the line). Text inside another variable's quoted value
+    over several lines is not an assignment, even when it looks like one."""
+    out, at = [], 0
+    while at < len(text):
+        end = at
+        if m := ASSIGN_RE.match(text, at):
+            quoted = QUOTED_RE.match(text, m.end())
+            end = quoted.end() if quoted else m.end()
+        line = re.compile(r"[^\r\n]*").match(text, end).end()
+        if m and m[1] == name:
+            out.append((text.index("=", m.end(1)) + 1, line))
+        at = line + 1
+    return out
 
 
 def _read(p: Path) -> str:
@@ -52,9 +69,9 @@ def _read(p: Path) -> str:
 
 def check_old(p: Path, name: str) -> None:
     """ValueError when NAME already has a value over several lines: replacing one line of it would break the file."""
-    for m in _line(name).finditer(_read(p)):
-        old = m[2].strip()
-        if old[:1] in ("'", '"') and not re.search(rf"(?<!\\)(?:\\\\)*{old[0]}", old[1:]):
+    text = _read(p)
+    for a, b in _values(text, name):
+        if "\n" in text[a:b]:
             raise ValueError(f"{name} in {p} holds a value of several lines: remove it there first.")
 
 
@@ -66,25 +83,34 @@ def _quoted(value: str) -> str:
     return '"' + re.sub(r'([\\"$`])', r"\\\1", value) + '"'
 
 
-def write(path: str, name: str, value: str) -> str:
-    """Set NAME in the .env file (created with mode 0600), keeping every other line. Returns a warning or ''."""
-    p, value = target(path), value.strip("\r\n")
-    if not NAME_RE.match(name):
-        raise ValueError(f"Not an environment variable name: {name!r}")
+def checked(value: str) -> str:
+    """The value as it will be saved; ValueError when a .env file cannot hold it. Both sides ask before anything is
+    sent or written."""
+    value = value.strip("\r\n")
     if not value.strip():
         raise ValueError("The value is empty.")
     if re.search(r"[\r\n\0]", value):
         raise ValueError("The value has more than one line; a .env file cannot hold it.")
-    if "-----BEGIN" in value and "\\n" not in value:  # a browser's password field drops the line breaks
+    if "-----BEGIN" in value and "\\n" not in value:  # its line breaks were lost on the way
         raise ValueError("This looks like a key of several lines; a .env file cannot hold it. Save it as its own file.")
+    return value
+
+
+def write(path: str, name: str, value: str) -> str:
+    """Set NAME in the .env file (created with mode 0600), keeping every other line. Returns a warning or ''."""
+    p, value = target(path), checked(value)
+    if not NAME_RE.match(name):
+        raise ValueError(f"Not an environment variable name: {name!r}")
     check_old(p, name)
     old = _read(p)
     eol = "\r\n" if "\r\n" in old else "\n"
-    new, n = _line(name).subn(lambda m: f"{m[1]}{name}={_quoted(value)}", old)
-    if not n:
+    new, places = old, _values(old, name)
+    for a, b in reversed(places):
+        new = new[:a] + _quoted(value) + new[b:]
+    if not places:
         new = old + (eol if old and not old.endswith("\n") else "") + f"{name}={_quoted(value)}{eol}"
     mode = p.stat().st_mode & 0o777 if p.exists() else 0o600
-    tmp = p.with_name(f".env.tmp{os.getpid()}")
+    tmp = p.with_name(f".env.tmp{secrets.token_hex(6)}")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:

@@ -39,9 +39,9 @@ border:1px solid var(--line);border-radius:.5rem;cursor:pointer}
 .option:hover{border-color:var(--soft)}.option:has(:checked){border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .option span{flex:1;overflow-wrap:anywhere}input[type=radio]{accent-color:var(--accent);margin:0}
 label.field{display:block;font-size:.9rem;color:var(--soft);margin:0 0 1.25rem}
-textarea,input[type=password]{display:block;width:100%;margin-top:.35rem;padding:.65rem .75rem;font:inherit;color:var(--ink);
+textarea{display:block;width:100%;margin-top:.35rem;padding:.65rem .75rem;font:inherit;color:var(--ink);
 background:var(--card);border:1px solid var(--line);border-radius:.5rem}
-textarea{min-height:5.5rem;resize:vertical}
+textarea{min-height:5.5rem;resize:vertical}textarea.secret{min-height:0;resize:none;-webkit-text-security:disc}
 .row{display:flex;gap:.75rem;flex-wrap:wrap}
 button{font:inherit;font-weight:600;padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid var(--line);
 background:transparent;color:var(--ink);cursor:pointer}button.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
@@ -83,7 +83,9 @@ def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str, lea
             f'<div class="msg"><p class="soft">{e(who)}</p><p class="text">{e(t)}</p></div>' for who, t in thread)
             + "</details>")
     if d.kind == "secret":
-        fields = ('<label class="field">Value<input type="password" name="secret" autocomplete="off" autofocus></label>')
+        fields = ('<label class="field">Value<textarea class="secret" name="secret" rows="1" autocomplete="off" '
+                  'autocapitalize="off" spellcheck="false" autofocus></textarea></label>')  # keeps line breaks, so that
+        # a value of several lines is refused; a password field would join them without a word
     else:
         rec = '<small class="soft">Recommended</small>'
         fields = "<fieldset>" + "".join(
@@ -95,7 +97,8 @@ def form(d: Decision, thread: list[tuple[str, str]], error: str, nonce: str, lea
     return shell(d.question, head + text + (f'<p class="bad" role="alert">{e(error)}</p>' if error else "")
                  + f'<form method="post">{fields}<div class="row"><button class="main" name="do" value="answer">{main}'
                  f'</button><button name="do" value="decline">Decline</button></div></form>'
-                 f'<p class="soft after">{e(where(d))}.</p>', nonce, leave)
+                 f'<p class="soft after">{e(where(d))}. '
+                 f'This page closes by itself after {max(1, leave // 60)} minutes.</p>', nonce, leave)
 
 
 def closed(title: str, text: str, nonce: str) -> str:
@@ -109,8 +112,8 @@ class Page(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.d, self.thread, self.path, self.lock = d, thread, f"/{secrets.token_urlsafe(24)}", threading.Lock()
         self.host = f"127.0.0.1:{self.server_address[1]}"
-        self.url, self.done = f"http://{self.host}{self.path}", False
-        self.stop, self.forms = time.monotonic() + LIFETIME, 0  # forms: how many tabs may still show one
+        self.url, self.done, self.closing = f"http://{self.host}{self.path}", False, False
+        self.lifetime, self.stop, self.forms = LIFETIME, time.monotonic() + LIFETIME, 0  # forms: how many tabs may still show one
 
     def settled(self) -> str:
         """The status when it was settled elsewhere (terminal, prompt), else ''."""
@@ -123,9 +126,10 @@ class Page(ThreadingHTTPServer):
         """Serve until answered or out of time. While a form may be open in a tab, the port is kept even when the
         request was settled elsewhere."""
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
-        self.stop = time.monotonic() + lifetime
+        self.lifetime, self.stop = lifetime, time.monotonic() + lifetime
         while time.monotonic() < self.stop and (self.forms or not (self.done or self.settled())):
             time.sleep(0.5)
+        self.closing = True  # no new form: it could be sent after the port is free
         time.sleep(0.5)  # let the last response leave
         self.shutdown()
         self.server_close()
@@ -152,6 +156,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def form(self, status: int, error: str) -> None:
         s = self.server
+        s.stop = max(s.stop, time.monotonic() + s.lifetime)  # opened again, or a mistake to correct: full time again
         leave = max(1, int(s.stop - time.monotonic()) - LEAVE)
         self.reply(status, lambda n: form(s.d, s.thread, error, n, leave))
 
@@ -170,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if status := ("settled" if s.done else s.settled()):
             return self.reply(200, lambda n: closed(f"Already {status}", "You can close this tab.", n))
+        if s.closing:
+            return self.reply(200, lambda n: closed("This page has closed", "Open it again from your agent or the inbox.", n))
         s.forms += 1
         self.form(200, "")
 

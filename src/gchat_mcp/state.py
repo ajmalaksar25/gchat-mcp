@@ -100,6 +100,11 @@ def is_reported(state: dict, msg: str) -> bool:
     return msg in state["reported"]
 
 
+def triggers(state: dict) -> dict:
+    """The reported ids of the inbox, without those of agent messages."""
+    return {k: v for k, v in state["reported"].items() if not k.startswith(AGENT_KEY)}
+
+
 def record(state: dict, msgs, now: datetime) -> None:
     stamp = now.astimezone(timezone.utc).isoformat()
     for m in msgs:

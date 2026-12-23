@@ -70,6 +70,24 @@ def test_a_pasted_key_is_only_ever_text(box, home, raw):
     assert [a for _, a in box.sent_calls] == [{"secret": "one-line"}]
 
 
+def test_a_short_unmarked_paste_is_text_too(box, home):
+    add("API_KEY", (), secret=True, save_to=str(home / ".env"))
+    box.local = decisions.all_()
+    press(box, "enter", "enter")
+    box.feed(tui.keys_in("ab\rcd"))
+    assert box.sent_calls == [] and box.text == ""
+
+
+def test_a_paste_cut_anywhere_is_still_a_paste():
+    raw = "j\x1b[200~rdq\x1b[201~k"
+    for i in range(1, len(raw)):
+        read = tui.Reader()
+        got = [k for k in read(raw[:i]) + read(raw[i:]) if k != "esc"]  # a lone Esc cannot wait to see what follows
+        assert got == ["j", "rdq", "k"] and isinstance(got[1], tui.Paste), i
+    read = tui.Reader()
+    assert read("\x1b[A\x1b") == ["up", "esc"] and read("[200~never ends") == [] and read("\x03") == ["quit"]
+
+
 def test_two_enters_answer_nothing(box):
     add()
     box.local = decisions.all_()
@@ -191,7 +209,9 @@ def test_on_a_real_terminal(home):
         return got
     until("Which database?")
     assert decisions.inbox_is_open()
-    os.write(fd, b"\r2\r")
+    for k in (b"\r", b"2", b"\r"):  # a person: one key at a time
+        os.write(fd, k)
+        time.sleep(0.15)
     until("Answered: MySQL")
     assert decisions.get(d.id).via == "terminal"
     add("Another one?")  # appears by itself
@@ -271,7 +291,11 @@ def test_an_open_form_leaves_before_the_port_is_free(page):
     d = add()
     p, t = page(d)
     _, body = http_(p)
-    assert 'http-equiv="refresh"' in body and "about:blank" in body
+    assert 'http-equiv="refresh"' in body and "about:blank" in body and "closes by itself" in body
+    p.stop = time.monotonic() + 3  # near its end
+    http_(p)
+    assert p.stop > time.monotonic() + 15  # opened again: the full time
+    p.forms = 1
     decisions.answer(d, "terminal", "MySQL")
     time.sleep(1.5)
     assert t.is_alive()  # the tab may still send, so nobody else may get this port

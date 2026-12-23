@@ -120,7 +120,7 @@ class Inbox:
         if now < self.deaf:
             self.deaf = now + 0.5
             return
-        if "enter" in keys[:-1] and len(keys) > 8 and not any(isinstance(k, Paste) for k in keys):
+        if "enter" in keys[:-1] and not any(isinstance(k, Paste) for k in keys):
             keys, self.deaf = [Paste("".join("\n" if k == "enter" else k for k in keys if len(k) == 1 or k == "enter"))], now + 0.5
         for k in keys:
             self._paste(k) if isinstance(k, Paste) else self.key(k)
@@ -316,6 +316,8 @@ class Worker(threading.Thread):
                 self.incoming.forget(d)
             except Exception as e:  # noqa: BLE001 (shown on the status line; the request stays in the list)
                 said, ok = one_line(str(e)), False
+                self.incoming.forget(d)  # it may have changed: read it again now, not in a minute
+                self.next_chat = 0.0
             self._back(lambda d=d, said=said, ok=ok: self.inbox.sent(d, said, ok))
 
     def _chat(self):
@@ -354,9 +356,19 @@ class Reader:
 
     def __init__(self):
         self.held: str | None = None  # the paste so far
+        self.part, self.esc = "", False  # a start mark cut in two by the read
 
     def __call__(self, text: str) -> list[str]:
         out = []
+        if self.held is not None and text == "\x03":  # Ctrl-C always works, also when an end mark got lost
+            self.held = None
+            return ["quit"]
+        text, self.part = ("\x1b" if self.esc and text.startswith(self.ON[1:]) else self.part) + text, ""
+        if self.held is None:
+            n = next((n for n in range(len(self.ON) - 1, 1, -1) if text.endswith(self.ON[:n])), 0)
+            if n:
+                text, self.part = text[:-n], text[-n:]
+        self.esc = text.endswith("\x1b")
         while text:
             if self.held is None:
                 before, mark, text = text.partition(self.ON)
@@ -396,6 +408,7 @@ def main() -> int:
     signal.signal(signal.SIGWINCH, wake)
     signal.signal(signal.SIGTERM, lambda *_: (inbox.key("quit"), wake()))
     shown, seen, minute = None, None, 0
+    decisions.prune()
     with decisions.inbox_open():
         try:
             tty.setraw(fd)
@@ -422,6 +435,11 @@ def main() -> int:
                     data = os.read(fd, 4096)
                     if not data:
                         break
+                    # Enter with more behind it is a paste cut by the read, not a person
+                    while data[-1:] in b"\r\n" and len(data) < 1 << 20 and select.select([fd], [], [], 0.05)[0]:
+                        if not (more := os.read(fd, 4096)):
+                            break
+                        data += more
                     inbox.feed(read(decode(data)))
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)

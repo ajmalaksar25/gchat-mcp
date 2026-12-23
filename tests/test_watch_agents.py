@@ -64,6 +64,12 @@ def test_not_printed_twice_next_to_chats_and_inbox(srv):
     assert any(e["event"] == "message" for e in lines)  # people's messages still come through
 
 
+def test_a_wrong_chat_name_takes_no_agent_message(srv):
+    put(srv, "DM1", "g1", "2026-11-23T12:45:00Z", "222", ASKS)
+    assert [e["event"] for e in run(chats=["No Such Person"], expect=1)] == ["stopped"]
+    assert [e["event"] for e in run()] == ["agent"]
+
+
 def test_without_the_flag_nothing_changes(srv):
     put(srv, "DM1", "g1", "2026-11-23T12:45:00Z", "222", ASKS)
     ended(decisions.save(ask()), choice="Postgres")
@@ -164,6 +170,23 @@ def test_unreadable_thread_does_not_silence_agents(srv, monkeypatch):
     put(srv, "DM1", "g1", "2026-11-23T12:45:00Z", "222", ASKS)
     monkeypatch.setattr(decisions, "refresh", lambda d: (_ for _ in ()).throw(RuntimeError("503")))
     assert [e["event"] for e in run()] == ["agent"]
+
+
+def test_a_conversation_that_is_gone_is_a_note_then_expires(srv, monkeypatch):
+    d = ask(asked_to="Dana")
+    d.space, d.message, d.thread = "spaces/GONE", "spaces/GONE/messages/q", "spaces/GONE/threads/T"
+    decisions.save(d)
+    real = watch.chat.messages
+    monkeypatch.setattr(watch.chat, "messages", lambda s, *a, **k: real(s, *a, **k) if s != "spaces/GONE" else
+                        (_ for _ in ()).throw(watch.chat.ApiError("messages", 404, "not found")))
+    assert [e["event"] for e in run(polls=4)] == ["note"]
+    d.expires = time.time() - 50
+    decisions.save(d)
+    assert run() == []  # settled just now: left a moment for a tool that may be waiting for it
+    p = decisions.root() / f"{d.id}.end.json"
+    p.write_text(json.dumps({**json.loads(p.read_text()), "at": time.time() - 10}))
+    [e] = run()
+    assert (e["event"], e["status"]) == ("decision", "expired")
 
 
 def test_flag_alone_does_not_turn_the_inbox_on(monkeypatch):

@@ -313,7 +313,8 @@ get_decision(id, wait_seconds) / list_decisions() / cancel_decision(id)
   `.env` file; the agent learns only that it was saved. Between colleagues it is encrypted for that one request
   (X25519, HKDF-SHA256, ChaCha20-Poly1305), so Chat holds only ciphertext. The key travels
   in the request, so this protects the value from readers of Chat, not from someone who controls your colleague's
-  Google account: ask yourself whether you expected the request. A value of several lines (a PEM key) is refused. An agent that can read the file can still
+  Google account: ask yourself whether you expected the request. A value of several lines (a PEM key) is refused. An existing file keeps its permissions; you are
+  warned when every user of the computer can read it. An agent that can read the file can still
   read the value.
 - Requests live in `~/.config/gchat-mcp/decisions` (0600, dir 0700; `$GCHAT_MCP_DECISIONS_DIR` moves it) and are
   forgotten a week after they expire. They hold the question, context and answer, never a secret's value.

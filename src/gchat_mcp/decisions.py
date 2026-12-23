@@ -10,6 +10,7 @@ the inbox and the page small.
 """
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -30,7 +31,7 @@ except ImportError:  # pragma: no cover (Windows)
 
 OPEN, ANSWERED, DECLINED, EXPIRED, CANCELLED = "open", "answered", "declined", "expired", "cancelled"
 KEEP_SECONDS = 7 * 86400  # requests are forgotten this long after they expire
-DAYS, SPACES, PER_SPACE = 3, 60, 200  # how far the Chat scan looks
+DAYS, SPACES, PER_SPACE = 7, 60, 200  # how far the Chat scan looks; a request is open for at most 7 days
 ID_RE = re.compile(r"^d-[0-9a-f]{12}$")
 
 
@@ -67,6 +68,11 @@ class Decision:
     def unsettled(self) -> bool:
         """Still to be looked up in Chat: open, or expired before anyone looked whether an answer came in time."""
         return self.status == OPEN or (self.status == EXPIRED and bool(self.space) and not self.at)
+
+
+def is_dm(space: dict) -> bool:
+    """A conversation with exactly one other person: only there is it clear who asks and who answers."""
+    return space.get("spaceType") == "DIRECT_MESSAGE" and not space.get("singleUserBotDm")
 
 
 # --- text from other people and agents
@@ -118,6 +124,8 @@ def new(question: str, options: list[str] | None = None, recommended: str = "", 
         raise ValueError("options: give 2 to 9, or none for a written answer.")
     if len({o.casefold() for o in options}) != len(options) or any(not 0 < len(o) <= 120 for o in options):
         raise ValueError("options: each must be different and 1 to 120 characters.")
+    if any(o.casefold().endswith("(recommended)") for o in options):
+        raise ValueError("options: leave out \"(recommended)\"; pass that option as `recommended`.")
     if recommended and one_line(recommended) not in options:
         raise ValueError("recommended: must be exactly one of the options.")
     if len(context) > 8000:
@@ -133,7 +141,8 @@ def new(question: str, options: list[str] | None = None, recommended: str = "", 
     return Decision(id=f"d-{secrets.token_hex(6)}", kind="secret" if secret else "choice" if options else "text",
                     question=question, options=options, recommended=one_line(recommended), context=clean(context).strip(),
                     asked_by=agents.name(asked_by), asked_to=asked_to, created=now, save_to=save_to,
-                    expires=now + 60 * max(1, min(minutes, 7 * 1440)))
+                    # a whole minute, as the Chat text says it, so both sides close at the same moment
+                    expires=60 * math.ceil(now / 60 + max(1, min(minutes, 7 * 1440 - 1))))
 
 
 def save(d: Decision, private_key: str = "") -> Decision:
@@ -165,7 +174,7 @@ def all_() -> list[Decision]:
     out = []
     for p in root().glob("d-*.json"):
         if ID_RE.match(p.stem):
-            with contextlib.suppress(ValueError, TypeError):  # a half-deleted or foreign file is not a decision
+            with contextlib.suppress(ValueError, TypeError, OSError):  # a half-deleted, foreign or unreadable file
                 out.append(get(p.stem))
     return sorted(out, key=lambda d: d.created, reverse=True)
 
@@ -210,24 +219,34 @@ def untold(seen: set[str], since: float, settle: float = 2.0) -> tuple[list[Deci
 def prune() -> None:
     for d in all_():
         if time.time() > d.expires + KEEP_SECONDS:
-            for ext in (".json", ".end.json", ".key", ".told", ".lock"):
-                (root() / f"{d.id}{ext}").unlink(missing_ok=True)
+            _forget(d)
+
+
+def _forget(d: Decision) -> None:
+    for ext in (".json", ".end.json", ".key", ".told", ".lock"):
+        (root() / f"{d.id}{ext}").unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _lock(name: str):
+    fd = os.open(root() / name, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
 def _settling(d: Decision, given: float | None = None):
     """Held while a request is being ended. ValueError when it is not open any more. `given`: when a colleague
     answered, so an answer that came in time still counts when it is read after the request expired."""
-    fd = os.open(root() / f"{d.id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if fcntl:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with _lock(f"{d.id}.lock"):
         now = get(d.id)
         if now.status != OPEN and not (now.unsettled and given is not None and given <= now.expires):
             raise ValueError(f"This request is already {now.status}.")
         yield
-    finally:
-        os.close(fd)
 
 
 def _end(d: Decision, status: str, choice: str = "", note: str = "", by: str = "you", via: str = "") -> Decision:
@@ -247,7 +266,7 @@ def end(d: Decision, status: str, choice: str = "", note: str = "", by: str = "y
 
 def _save_secret(d: Decision, value: str, given: float | None = None, **how) -> str:
     """Write the value to the file and end the request, or neither. Returns what was saved, for people."""
-    with _settling(d, given):
+    with _settling(d, given), _lock("env.lock"):  # one file write at a time: two keys may go to the same file
         said = f"to {d.save_to}. {secretfile.write(d.save_to, d.question, value)}".strip()
         _end(d, ANSWERED, note=f"Saved {said}", **how)
     return f"Saved {d.question} {said}"
@@ -300,7 +319,7 @@ def ask_text(d: Decision) -> str:
 def parse_ask(kind: str, text: str) -> dict:
     """The fields of a Decision from an agent's message. Anything unexpected stays visible as text."""
     lines, options, rec = clean(text).strip().split("\n"), [], ""
-    out = {"kind": "text"}
+    out = {"kind": "broken" if kind == SECRET else "text"}  # a damaged secret request must not become a question
     if kind == SECRET:
         keys = KEY_RE.findall(text)
         if len(keys) == 1 and secretfile.NAME_RE.match(lines[0].strip()):  # two keys: not ours, do not pick one
@@ -326,7 +345,7 @@ def answer_text(d: Decision, choice: str, note: str, declined: bool, secret: str
     if declined:
         return f"{NO}\n{note}".strip()
     if d.kind == "secret":
-        return f"{SEALED}{d.question} (encrypted)\n{secretfile.seal(d.key, d.question, secret.strip(chr(13) + chr(10)))}"
+        return f"{SEALED}{d.question} (encrypted)\n{secretfile.seal(d.key, d.question, secretfile.checked(secret))}"
     return f"{YES}[{d.options.index(choice) + 1}] {choice}\n{note}".strip() if choice else f"{TEXT}\n{note}"
 
 
@@ -349,6 +368,9 @@ def read_answer(d: Decision, text: str) -> dict | None:
     if first == TEXT:
         return {"status": ANSWERED, "note": rest, "via": via}
     pick = first.removeprefix(YES)
+    if pick != first and (m := re.match(r"^\[(\d)\] (.+)$", pick)):  # from one of our surfaces: exact, or nothing
+        o = d.options[int(m[1]) - 1] if 0 < int(m[1]) <= len(d.options) else ""
+        return {"status": ANSWERED, "choice": o, "note": rest, "via": via} if o == m[2] else None
     m = re.match(r"^\[?(\d)[\].)]?(?: (.+))?$", pick)
     fits = [o for i, o in enumerate(d.options, 1) if pick.casefold() == o.casefold()
             or (m and int(m[1]) == i and (not m[2] or m[2].casefold() == o.casefold()))]
@@ -375,16 +397,21 @@ def send(d: Decision, space: str) -> Decision:
     if d.kind == "secret":
         private, d.key = secretfile.new_key()
     from . import chat
-    posted = post(space, ask_text(d))
+    save(d, private)  # first: a question whose key or record could not be stored must not go out
+    try:
+        posted = post(space, ask_text(d))
+    except BaseException:
+        _forget(d)
+        raise
     d.space, d.message, d.thread = space, posted["name"], posted.get("thread", {}).get("name", "")
-    save(d, private)  # before anything else can fail: the question is out
-    if not d.thread:
-        with contextlib.suppress(chat.ApiError, OSError):  # `refresh` looks again
-            _find_thread(d)
+    _write(root() / f"{d.id}.json", asdict(d))
+    with contextlib.suppress(chat.ApiError, OSError):  # `refresh` looks again
+        _read_back(d)
     return d
 
 
-def _find_thread(d: Decision) -> None:
+def _read_back(d: Decision) -> None:
+    """Check that the question is in Chat, and note its thread, where the answer will be."""
     from . import chat
     d.thread = chat.get(d.message, "messages.get").get("thread", {}).get("name", "")
     _write(root() / f"{d.id}.json", {**json.loads((root() / f"{d.id}.json").read_text(encoding="utf-8")), "thread": d.thread})
@@ -396,23 +423,38 @@ def refresh(d: Decision) -> list[str]:
     from . import chat, fmt, targets
     if not d.unsettled or not d.space:
         return []
-    if not d.thread:
-        _find_thread(d)
     me, others, over = chat.me_id(), [], time.time() >= d.expires
-    for m in reversed(chat.messages(d.space, "", d.thread, 100)[0]):  # oldest first
+    try:
+        if not d.thread:
+            _read_back(d)
+        # without its thread, any "1" in the conversation would look like the answer
+        found = chat.messages(d.space, "", d.thread, 500)[0] if d.thread else []
+    except chat.ApiError as e:
+        if e.status not in (403, 404) or "SCOPE" in (e.reason or ""):
+            raise
+        if over:  # the conversation is gone for me: no answer will be read any more
+            _expire(d)
+            return []
+        raise ValueError(f"The conversation with {d.asked_to} cannot be read any more ({e}).") from e
+    for m in reversed(found):  # oldest first
         if m["name"] == d.message or targets.sender_is_me(m, me) or m.get("sender", {}).get("type") == "BOT":
             continue
-        given = fmt.parse_ts(m["createTime"]).timestamp()
+        # an edited message counts from its edit: it may only then have become an answer
+        given = max(fmt.parse_ts(t).timestamp() for t in (m["createTime"], m.get("lastUpdateTime")) if t)
         if given > d.expires:
-            break
+            continue
         a, by = read_answer(d, _text(m)), chat.who(m.get("sender", {}))
         if a and "sealed" in a:
             try:
-                value = secretfile.unseal((root() / f"{d.id}.key").read_text(), d.question, a["sealed"])
+                value = secretfile.checked(
+                    secretfile.unseal((root() / f"{d.id}.key").read_text(), d.question, a["sealed"]))
             except (ValueError, FileNotFoundError):
-                continue  # not for this request, or already settled by another process
-            if get(d.id).unsettled:
+                continue  # not for this request, not usable, or already settled by another process
+            try:
                 _save_secret(d, value, given, by=by, via="chat")
+            except ValueError:
+                if get(d.id).unsettled:  # the file could not be written; else another process was first
+                    raise
             return others
         if a:
             if d.kind == "secret" and a["note"]:  # may hold the value, typed in the wrong place
@@ -422,17 +464,29 @@ def refresh(d: Decision) -> list[str]:
             return others
         others.append("(a reply; open Chat to read it)" if d.kind == "secret" else clean(_text(m)).strip())
     if over:
-        with contextlib.suppress(ValueError):
-            _end(d, EXPIRED, by="")
+        _expire(d)
     return others
 
 
-def cancel(d: Decision) -> None:
+def _expire(d: Decision) -> None:
+    with _lock(f"{d.id}.lock"):
+        if get(d.id).unsettled:
+            _end(d, EXPIRED, by="")
+
+
+def cancel(d: Decision) -> str:
+    """Withdraw it. Returns the Chat message that tells a colleague so, if any."""
+    sent = ""
+    if d.space:
+        from . import chat
+        with contextlib.suppress(chat.ApiError, OSError, ValueError):
+            refresh(d)  # they may have answered already: then that counts
     if (status := get(d.id).status) != OPEN:
         raise ValueError(f"This request is already {status}.")
     if d.space:  # first, so a failure here leaves it open and can be tried again
-        post(d.space, f"🤖 {d.asked_by} {WITHDRAWS}\nNo answer needed any more.", d.thread)
+        sent = post(d.space, f"🤖 {d.asked_by} {WITHDRAWS}\nNo answer needed any more.", d.thread)["name"]
     end(d, CANCELLED)
+    return sent
 
 
 def _incoming(space: dict, m: dict, kind: str, agent: str, text: str) -> Decision:
@@ -454,7 +508,10 @@ def _open_in(space: dict, msgs: list[dict], me: str) -> list[Decision]:
             if held and (held[1].kind == "text" or read_answer(held[1], text)):
                 del waiting[thread]
         elif msg and msg[1] in (agents.ASKS, DECISION, SECRET) and m["sender"].get("type") != "BOT":
-            waiting[thread] = (m["sender"]["name"], _incoming(space, m, msg[1], msg[0], msg[2]))
+            d = _incoming(space, m, msg[1], msg[0], msg[2])
+            waiting.pop(thread, None)
+            if d.kind != "broken":
+                waiting[thread] = (m["sender"]["name"], d)
         elif msg and msg[1] == WITHDRAWS and held and held[0] == m["sender"]["name"]:
             del waiting[thread]
     return [d for _, d in waiting.values() if time.time() < d.expires]
@@ -476,7 +533,7 @@ class Incoming:
             settings = st["settings"]
         out = []
         for s in [s for s in chat.spaces()[0] if s.get("lastActiveTime", since) >= since][:SPACES]:
-            if s.get("spaceType") != "DIRECT_MESSAGE" or state.space_pref(settings, s["name"]) == "mute":
+            if not is_dm(s) or state.space_pref(settings, s["name"]) == "mute":
                 continue
             active = s.get("lastActiveTime", "")
             if self.seen.get(s["name"], (None,))[0] != active:
@@ -496,17 +553,21 @@ def load_incoming(message: str) -> tuple[Decision, list[dict]]:
     """One request from Chat, checked to be still open, and its whole thread (oldest first) for the page."""
     from . import chat, targets
     m = chat.get(targets.message_ref(message), "messages.get")
-    space = {"name": "/".join(message.split("/")[:2])}
+    space = chat.get("/".join(message.split("/")[:2]), "spaces.get")
+    if not is_dm(space):
+        raise ValueError("Only a request in a direct message can be answered here.")
     msgs = chat.messages(space["name"], "", m.get("thread", {}).get("name", ""), 50)[0]
     for d in _open_in(space, msgs, chat.me_id()):
         if d.id == message:
             return d, msgs[::-1]
-    raise ValueError("This request is already settled or expired.")
+    raise ValueError("This request is not open any more (settled, expired or changed).")
 
 
 def _answer_chat(d: Decision, choice: str, note: str, declined: bool, secret: str) -> str:
     text = answer_text(d, choice, note, declined, secret)
-    load_incoming(d.id)  # still open? it may have been answered from the phone meanwhile
+    now = load_incoming(d.id)[0]  # still open? it may have been answered from the phone meanwhile
+    if (now.kind, now.question, now.options, now.key, now.context) != (d.kind, d.question, d.options, d.key, d.context):
+        raise ValueError("Not sent: the request was changed after you opened it. Open it again to see what it asks now.")
     post(d.space, text, d.thread)
     return f"Sent to {d.asked_by}."
 
