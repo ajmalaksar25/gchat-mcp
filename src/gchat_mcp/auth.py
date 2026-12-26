@@ -1,5 +1,7 @@
 """User OAuth credentials: login subcommand writes the token; the server only reads/refreshes it."""
+import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -7,6 +9,8 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
+
+from . import files
 
 DIR = Path.home() / ".config" / "gchat-mcp"
 CLIENT = DIR / "client_secret.json"
@@ -35,10 +39,11 @@ class AuthError(RuntimeError):
 
 def _save(creds: Credentials) -> None:
     DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = TOKEN.with_name(f".{TOKEN.name}.{os.getpid()}.{threading.get_ident()}")  # swapped in whole: others read it now
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(creds.to_json())
-    os.chmod(TOKEN, 0o600)
+    files.replace(tmp, TOKEN)
 
 
 def credentials() -> Credentials:
@@ -49,7 +54,7 @@ def credentials() -> Credentials:
     if not TOKEN.exists():
         raise AuthError("Google Chat is not authorised: run `gchat-mcp login` in a terminal.")
     # Keep the token's own granted scopes: refreshing with an ungranted scope fails and would break reads.
-    creds = Credentials.from_authorized_user_file(str(TOKEN))
+    creds = Credentials.from_authorized_user_info(json.loads(files.read_text(TOKEN)))
     if not creds.valid:
         if not creds.refresh_token:
             raise AuthError("Saved token has no refresh token: run `gchat-mcp login`.")

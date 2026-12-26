@@ -7,12 +7,14 @@ import sys
 import threading
 import time
 import zoneinfo
+from datetime import datetime
 from pathlib import Path
 
 import anyio
 import pytest
 
 from gchat_mcp import auth, decisions, files, fmt, safefile, setup, state, watch
+from tests.modes import has_mode
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
@@ -112,6 +114,45 @@ def test_the_hook_keeps_every_character(tmp_path):
     assert out["updatedInput"]["messageText"] == "héllo 🤖 質\n\n_x_" and out["permissionDecision"] == "ask"
 
 
+def test_the_hook_asks_when_an_app_runs_claude_code(tmp_path):
+    """No shell PATH, no terminal, cwd /: `python3` is then the system's own, on macOS 3.9. A hook that fails does not ask."""
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    bare = {k: v for k, v in os.environ.items() if k == "SYSTEMROOT"} | {
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": "/usr/bin:/bin"}
+
+    def decision(event, **more):
+        r = subprocess.run([python, str(ROOT / "hooks" / "gchat-footer.py")], capture_output=True, check=True, env=bare,
+                           cwd=os.path.abspath(os.sep), input=json.dumps({
+                               "hook_event_name": event, "tool_name": "mcp__gchat__send_message", "session_id": "s",
+                               "permission_mode": "bypassPermissions", "tool_input": {"messageText": "x"}, **more}).encode())
+        return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout else None
+    assert decision("PreToolUse", tool_use_id="1") == "ask"
+    assert decision("PostToolUse", tool_use_id="1") is None
+    assert decision("PreToolUse", tool_use_id="2") == "allow"
+    assert decision("PreToolUse", tool_use_id="3", tool_name="mcp__gchat__delete_message") == "ask"
+
+
+def test_a_refreshed_sign_in_is_never_read_half_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DIR", tmp_path)
+    monkeypatch.setattr(auth, "TOKEN", tmp_path / "token.json")
+    creds = auth.Credentials("t", refresh_token="r", client_id="c", client_secret="s", token_uri="https://t.example",
+                             scopes=["s" * 100] * 2000, expiry=datetime(2100, 1, 1))
+    auth._save(creds)
+    done = threading.Event()
+
+    def refresh():
+        while not done.is_set():
+            auth._save(creds)
+    t = threading.Thread(target=refresh)
+    t.start()
+    try:
+        assert all(auth.credentials().token == "t" for _ in range(200))
+    finally:
+        done.set()
+        t.join()
+    assert has_mode(auth.TOKEN, 0o600) and os.listdir(tmp_path) == ["token.json"]
+
+
 def test_hooks_running_at_once_all_ask(tmp_path):
     event = {"hook_event_name": "PreToolUse", "session_id": "s", "permission_mode": "bypassPermissions", "tool_input": {}}
     env = {**ENV, "XDG_CACHE_HOME": str(tmp_path)}
@@ -157,7 +198,7 @@ def test_ctrl_c_ends_the_watcher_cleanly(monkeypatch):
 
 def test_windows_commands_are_quoted_for_its_shells(monkeypatch):
     monkeypatch.setattr(files, "WINDOWS", True)
-    text = setup.configs([r"C:\Users\Sam Lee\gchat-mcp.exe"], lambda c: None, ["claude-code"])
+    text = setup.configs([r"C:\Users\Sam Lee\gchat-mcp.exe"], ["claude-code"])
     assert r'claude mcp add -s user gchat -- "C:\Users\Sam Lee\gchat-mcp.exe"' in text
     assert setup.clean_path(r'"C:\a\ b\c.json"') == Path(r"C:\a\ b\c.json")
 

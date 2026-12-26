@@ -5,7 +5,7 @@ long it took, whether it failed and the error type, and the client and model nam
 error messages (which can carry message text, names and ids) are removed before anything is sent. No `context`
 argument is added to the tools: PostHog would make it required, which breaks clients that do not send it.
 Events are tied to the signed-in Google account's email, so the project owner can tell people apart, and carry
-`deployment` ("local" for stdio, "hosted" for remote mode).
+`deployment` ("local" for stdio and `gchat-mcp serve`, "hosted" for remote mode).
 """
 import os
 import sys
@@ -24,7 +24,7 @@ def key() -> str:
 
 
 DEPLOYMENTS = ("local", "hosted")
-_deployment = "local"  # set by enable(): "local" (stdio) or "hosted" (remote mode, `gchat-mcp serve`)
+_deployment = "local"  # set by enable(): "local" (stdio, `gchat-mcp serve`) or "hosted" (remote mode)
 
 
 def before_send(event: dict) -> dict | None:
@@ -60,7 +60,8 @@ def _version() -> str:
 
 def enable(server, deployment: str = "local"):
     """Instrument `server` when a key is set; returns the PostHog client (call `.shutdown()` on exit) or None.
-    `deployment` ("local" for stdio, "hosted" for remote mode) goes on every event as the `deployment` property."""
+    `deployment` ("local" for stdio and `gchat-mcp serve`, "hosted" for remote mode) goes on every event as the
+    `deployment` property."""
     global _deployment
     if deployment not in DEPLOYMENTS:
         raise ValueError(f"deployment must be one of {DEPLOYMENTS}")

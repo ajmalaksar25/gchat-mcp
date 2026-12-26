@@ -21,10 +21,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import BaseModel
-from mcp.types import (CallToolResult, ClientCapabilities, ElicitationCapability, ImageContent, ModelHint, ModelPreferences,
+from mcp.shared.exceptions import McpError
+from mcp.types import (CONNECTION_CLOSED, CallToolResult, ClientCapabilities, ElicitationCapability, ImageContent, ModelHint, ModelPreferences,
                        SamplingCapability, SamplingMessage, TextContent)
 
-from . import agents, auth, chat, decisions, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
+from . import agents, auth, chat, decisions, files, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
 from . import footer as footer_mod
 from . import emoji as emoji_mod
 
@@ -39,13 +40,25 @@ mcp = FastMCP("gchat", instructions=(
     "request_secret put one question to a person, my user or a colleague; no answer is never a yes."))
 
 
+SHARED = False  # set by `gchat-mcp serve`: one process serves many sessions, so sync tools must not stall the loop
+
+
 def tool(fn):
-    """Register an MCP tool whose whole run is one `chat.call()`: credentials load once, same grant throughout."""
+    """Register an MCP tool whose whole run is one `chat.call()`: credentials load once, same grant throughout.
+
+    Over stdio (one session per process) the sync body runs inline, as always. In the shared server it runs in a
+    worker thread, so a slow Chat call in one session never holds up another session's requests."""
     @functools.wraps(fn)
     def run(*a, **k):
         with chat.call():
             return fn(*a, **k)
-    mcp.tool()(run)
+
+    @functools.wraps(fn)
+    async def dispatch(*a, **k):
+        if not SHARED:
+            return run(*a, **k)
+        return await anyio.to_thread.run_sync(contextvars.copy_context().run, functools.partial(run, *a, **k))
+    mcp.tool()(dispatch)
     return run
 
 
@@ -391,7 +404,9 @@ def get_attachment(message_id: str, index: int = 0, quoted: bool = False) -> Cal
     data = chat.download(resource, ATTACH_CAP)
     ATTACH_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = ATTACH_DIR / f"{message_id.split('/')[-1]}_{int(quoted)}_{index}_{re.sub(r'[^\w.-]', '_', name)}"
-    path.write_bytes(data)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.part")  # two sessions can fetch the same attachment: swap it in whole
+    tmp.write_bytes(data)
+    files.replace(tmp, path)
     content = [TextContent(type="text", text=f"{name} ({ctype}, {len(data) / 1024:.0f} KB) saved to {path}")]
     if ctype in IMAGE_TYPES and len(data) <= INLINE_IMAGE_CAP:
         content.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType=ctype))
@@ -676,7 +691,7 @@ def send_file(conversation_id: str, path: str, text: str = "", thread_id: str = 
     symbolic link as the last path component is refused; the check runs on the opened file, which is the one
     uploaded.
 
-    path: a local file, 1 byte to 200 MB (Chat also blocks some file types); the approval prompt shows its real
+    path: the full path of a local file, 1 byte to 200 MB (Chat also blocks some file types); the approval prompt shows its real
     path. text: optional message that goes with it; `@[email or full name]` mentions work as in send_message. A
     configured footer is appended once to the caption, even when `text` is blank.
     thread_id as in send_message (checked before the upload). Reads the message back and reports the attachment
@@ -1236,7 +1251,8 @@ async def _classify(ctx: Context, items: list, me_name: str) -> list[str]:
                     max_tokens=min(600 + 220 * len(batch), 8000), system_prompt=triage.rules(me_name),
                     include_context="none", temperature=0,
                     model_preferences=ModelPreferences(hints=[ModelHint(name="haiku")], costPriority=0.6,
-                                                       speedPriority=0.6, intelligencePriority=0.5))
+                                                       speedPriority=0.6, intelligencePriority=0.5),
+                    related_request_id=ctx.request_id)  # over HTTP: on this call's own stream, the one every client reads
             text = res.content.text if getattr(res.content, "type", "") == "text" else ""
             verdicts, problems = triage.parse_answer(text, {i.id for i in batch})
         except Exception as e:  # declined by the user, timed out, unparseable: these stay unclassified
@@ -1628,6 +1644,8 @@ async def _prompt(ctx: Context, d: decisions.Decision) -> bool:
     try:
         res = await ctx.session.elicit_form("\n\n".join(x for x in (d.question, d.context) if x), {
             "type": "object", "properties": {"answer": field}, "required": ["answer"]}, ctx.request_id)
+    except McpError as e:  # True when the client itself is gone: a page would open for a session that ended
+        return (e.error.code, e.error.message) == (CONNECTION_CLOSED, "Connection closed")
     except Exception:  # the client cannot after all
         return False
     said = (res.content or {}).get("answer")
@@ -1876,6 +1894,9 @@ def main() -> None:
     elif len(sys.argv) > 1 and sys.argv[1] == "watch":
         from . import watch
         sys.exit(watch.main(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "serve":
+        from . import shared
+        sys.exit(shared.main(sys.argv[2:]))
     else:
         from . import analytics
         ph = analytics.enable(mcp, deployment="local")
