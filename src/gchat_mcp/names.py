@@ -1,8 +1,8 @@
 """The names of my DMs and group chats, kept in a small file so that a new process need not look them up again.
 
 Google gives these conversations no name: it takes one request per conversation to read who is in it. The file holds
-conversation ids, the other members' names, a member count and the time of the lookup: no message text, and an email only for a person without a
-profile name.
+conversation ids, the other members' names, a member count and the time of the lookup: no message text, and an email
+only for a person without a profile name.
 One file per Google account under `~/.cache/gchat-mcp/names/`, 0600. A hosted server, and `$GCHAT_MCP_STATE=memory`,
 keep the names in the process only.
 """
