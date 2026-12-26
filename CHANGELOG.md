@@ -34,6 +34,7 @@ the new tools send without it asking.
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `manifest.json` for a Claude Desktop `.mcpb` bundle, built from a checkout (CONTRIBUTING).
 - Every tool has MCP annotations: `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`.
 - Analytics events carry `deployment` (`local` for stdio and `serve`, `hosted` for remote mode).
 - `gchat-mcp serve` (opt-in): one local process serves every client session over streamable HTTP on 127.0.0.1,

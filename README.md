@@ -123,6 +123,13 @@ in with their own Google account. It keeps no database: all tokens are encrypted
 [docs/remote.md](docs/remote.md) has the Cloud Run steps, the variables, and what differs from stdio
 (`send_file` and the decision tools are not offered there).
 
+### Claude Desktop bundle (`.mcpb`)
+Claude Desktop installs a `.mcpb` file by double click, without editing a config file. Build one from a checkout
+([CONTRIBUTING.md](CONTRIBUTING.md#claude-desktop-bundle)). The bundle holds this code and `uv.lock`; the app runs it
+with uv, which fetches Python and the dependencies on first start. It does not sign you in: do steps 1-5 above and
+run the sign-in once in a terminal,
+`uvx --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp setup`.
+
 ### Requirements
 - Python 3.13+ (uv installs it for you), macOS, Linux or Windows 10/11. CI runs the full test suite on all three.
   On Windows, private files have no `0600` mode; they are protected by the access rights of your user folder.

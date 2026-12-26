@@ -13,6 +13,15 @@ CI runs the same commands on Ubuntu and Windows for every pull request, and inst
 
 Code that differs per system goes in `files.py` (locks, replace, reads) or `windows.py`; the rest calls those.
 
+## Claude Desktop bundle
+`manifest.json` describes the [MCPB](https://github.com/modelcontextprotocol/mcpb) bundle and `.mcpbignore` what
+stays out of it. Check and build it with the official tool:
+```sh
+npx -y @anthropic-ai/mcpb@2.1.2 validate manifest.json
+npx -y @anthropic-ai/mcpb@2.1.2 pack . dist/google-chat-mcp.mcpb
+```
+A release changes `version` in `manifest.json` together with `pyproject.toml` (a test checks it).
+
 ## Rules for changes
 - **One concern per pull request**, with tests for the behaviour it changes, including the failure path.
 - **Tests never call Google or SubQ.** Use the in-memory Chat server in `tests/transport.py`; a recorded vendor
