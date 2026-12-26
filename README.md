@@ -290,6 +290,10 @@ claude mcp add -s user -e GCHAT_MCP_POSTHOG_KEY=phc_... gchat -- "$(which gchat-
   that project.
 
 ## Tools
+Every tool carries MCP annotations (a title, and whether it only reads, may overwrite or remove, is safe to repeat,
+and reaches outside this computer), so a client can tell them apart before calling. Reading triage results moves
+your watch cursor, so those tools are not marked read-only although they change nothing in Chat.
+
 Read: `find_conversations`, `read_conversation`, `search_messages`, `unread` (top-level messages by the space marker, thread replies by each thread's own marker), `needs_reply`, `inbox_triage` / `inbox_wait` (below), `get_attachment` (images inline, text files as text, all saved to `~/.cache/gchat-mcp/attachments`; Drive files go to the Google Drive connector), `list_reactions`, `list_members` (name, email, manager or member, human or app, joined), `notification_settings` (my Chat notification level and mute for one conversation). Every message line shows its short message id after the time; the full id is `{conversation}/messages/{short id}`.
 
 `search_messages(keywords, since, conversation_id, sender_email, limit, before)` uses Google's
