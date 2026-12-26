@@ -24,7 +24,7 @@ def key() -> str:
 
 
 DEPLOYMENTS = ("local", "hosted")
-_deployment = "local"  # set by enable(): "local" (stdio) or "hosted" (remote mode, `gchat-mcp serve`)
+_deployment = "local"  # set by enable(): "local" (stdio) or "hosted" (remote mode, `gchat-mcp serve-remote`)
 
 
 def before_send(event: dict) -> dict | None:

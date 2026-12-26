@@ -324,6 +324,16 @@ def test_the_local_server_starts_without_the_remote_mode_and_its_packages():
     assert out.returncode == 0 and "ok:" in out.stdout, out.stderr
 
 
+def test_serve_remote_says_what_is_missing(monkeypatch, capsys):
+    from gchat_mcp import server
+    for k in ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(sys, "argv", ["gchat-mcp", "serve-remote"])
+    with pytest.raises(SystemExit) as e:
+        server.main()
+    assert e.value.code == 2 and "GCHAT_MCP_BASE_URL" in capsys.readouterr().err
+
+
 def test_http_app_drops_the_tools_of_the_servers_own_computer_and_keeps_the_rest(tmp_path):
     """Runs in a child process: http_app() changes the server module for good."""
     code = ("import asyncio; from gchat_mcp import server; server.http_app(); "

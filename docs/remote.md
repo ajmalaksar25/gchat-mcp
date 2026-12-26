@@ -1,6 +1,6 @@
 # Remote mode: connect by URL (Claude custom connectors)
 
-`gchat-mcp serve` runs the same tools over **Streamable HTTP** at `/mcp`, behind OAuth, so a client that connects
+`gchat-mcp serve-remote` runs the same tools over **Streamable HTTP** at `/mcp`, behind OAuth, so a client that connects
 by URL (Claude on the web, desktop and mobile through *Settings > Connectors > Add custom connector*, or any MCP
 client that speaks remote servers) can use it. Each person who connects signs in with their own Google account;
 every Google call runs under that person's grant.
@@ -123,7 +123,7 @@ OAuth client. Personal use normally stays inside the free tier.
 uv sync --extra remote
 GCHAT_MCP_BASE_URL=http://localhost:8080 GCHAT_MCP_GOOGLE_CLIENT_ID=... GCHAT_MCP_GOOGLE_CLIENT_SECRET=... \
 GCHAT_MCP_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))') \
-GCHAT_MCP_ALLOWED_USERS=you@company.com uv run gchat-mcp serve
+GCHAT_MCP_ALLOWED_USERS=you@company.com uv run gchat-mcp serve-remote
 ```
 Add `http://localhost:8080/oauth/google/callback` to the Web client's redirect URIs and try it with
 `npx @modelcontextprotocol/inspector` against `http://localhost:8080/mcp`.

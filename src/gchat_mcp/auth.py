@@ -33,7 +33,7 @@ class AuthError(RuntimeError):
     pass
 
 
-# Remote mode (`gchat-mcp serve`) installs a source that returns the calling user's Google credentials for the
+# Remote mode (`gchat-mcp serve-remote`) installs a source that returns the calling user's Google credentials for the
 # current HTTP request; the local token file is then never read.
 _remote_source = None
 _relogin = "run `gchat-mcp login`"

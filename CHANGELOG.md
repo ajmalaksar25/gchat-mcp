@@ -66,7 +66,7 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
   command and JSON. The assistant prompt asks where you will use it, with these presets.
 - README: team setup (one shared key file from an Internal project, each person signs in as themselves), and the
   assistant prompt asks about a shared key file first and uses gcloud when it is there.
-- Remote mode: `gchat-mcp serve` (extra `remote`) serves the tools over Streamable HTTP with OAuth 2.1 (dynamic
+- Remote mode: `gchat-mcp serve-remote` (extra `remote`) serves the tools over Streamable HTTP with OAuth 2.1 (dynamic
   client registration, PKCE, refresh, revocation) and Google sign-in per user, so the server can be added to
   Claude as a custom connector. Stateless: every token is an encrypted blob, no database. Allowlist of users or
   domains, limited redirect URIs, `/healthz`, a `Dockerfile` and Cloud Run steps in `docs/remote.md`.

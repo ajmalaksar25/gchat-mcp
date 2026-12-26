@@ -1,5 +1,5 @@
 """FastMCP server: Google Chat read tools plus write tools (send, file, react, read state, edit) over stdio,
-or over Streamable HTTP with OAuth (`gchat-mcp serve`, see remote.py).
+or over Streamable HTTP with OAuth (`gchat-mcp serve-remote`, see remote.py).
 
 `gchat-mcp login` authorises. All Google calls go through `chat`; credentials come from `auth.credentials()` only.
 """
@@ -1900,7 +1900,7 @@ REMOTE_ONLY_LOCAL = ("send_file", "ask_decision", "request_secret", "get_decisio
 def http_app():
     """The ASGI app for remote mode (Streamable HTTP at /mcp, OAuth endpoints, /healthz); config from env.
 
-    Use it from any ASGI host, e.g. a Vercel `api/index.py` with `app = http_app()`, or run `gchat-mcp serve`.
+    Use it from any ASGI host, e.g. a Vercel `api/index.py` with `app = http_app()`, or run `gchat-mcp serve-remote`.
     """
     global REMOTE
     from starlette.applications import Starlette
@@ -1915,11 +1915,11 @@ def http_app():
     return app if isinstance(app, Starlette) else app()
 
 
-def serve(argv: list[str]) -> int:
+def serve_remote(argv: list[str]) -> int:
     import argparse
     import uvicorn
     from . import remote
-    p = argparse.ArgumentParser(prog="gchat-mcp serve", description="Run as a remote MCP server (Streamable "
+    p = argparse.ArgumentParser(prog="gchat-mcp serve-remote", description="Run as a remote MCP server (Streamable "
                                 "HTTP with OAuth) for clients that connect by URL. Configuration: docs/remote.md.")
     p.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
@@ -1935,8 +1935,8 @@ def serve(argv: list[str]) -> int:
 
 
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "serve":
-        sys.exit(serve(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "serve-remote":
+        sys.exit(serve_remote(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == "login":
         auth.login()
     elif len(sys.argv) > 1 and sys.argv[1] == "setup":

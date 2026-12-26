@@ -25,7 +25,7 @@ dependencies = ["mcp>=1.12,<2", "google-auth>=2.30", "google-auth-oauthlib>=1.2"
                 "tzlocal>=5; sys_platform == 'win32'"]  # the Windows zone as an IANA name
 
 [project.optional-dependencies]
-# `gchat-mcp serve`: remote MCP over Streamable HTTP with OAuth (docs/remote.md)
+# `gchat-mcp serve-remote`: remote MCP over Streamable HTTP with OAuth (docs/remote.md)
 remote = ["mcp>=1.30,<2", "cryptography>=43", "uvicorn>=0.30"]
 analytics = ["posthog>=8.2,<9"]  # opt-in PostHog MCP analytics; see README "Usage analytics (opt-in)"
 

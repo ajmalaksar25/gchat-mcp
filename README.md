@@ -117,7 +117,7 @@ Every step also runs without questions, for scripts and assistants:
 `setup --check` (one read-only call), `setup --guide`, `setup --print-config [--for claude-code,claude-desktop,claude-web,codex,cursor,other]`, `setup --explain-subq`.
 
 ### Option 3: host it and connect by URL (Claude on the web, desktop and mobile)
-`gchat-mcp serve` runs the same tools as a remote MCP server (Streamable HTTP at `/mcp`, OAuth with dynamic client
+`gchat-mcp serve-remote` runs the same tools as a remote MCP server (Streamable HTTP at `/mcp`, OAuth with dynamic client
 registration), so you add it in Claude under *Settings > Connectors > Add custom connector* and every person signs
 in with their own Google account. It keeps no database: all tokens are encrypted blobs. A `Dockerfile` is included;
 [docs/remote.md](docs/remote.md) has the Cloud Run steps, the variables, and what differs from stdio
@@ -516,7 +516,7 @@ The cursor lives in the server, so a manual `inbox_triage` and the schedule neve
 ### Hosted design (Cloud Run, per-user OAuth; steps 1 and 5 built, see docs/remote.md)
 1. Transport: Streamable HTTP; each request carries the user's Google OAuth grant. `chat` already keys sessions
    and identity per grant, and state is keyed by the account id, so one instance serves many users. **Built:**
-   `gchat-mcp serve`.
+   `gchat-mcp serve-remote`.
 2. State: a `Store` over Firestore (one document per user key, updated in a transaction), replacing `FileStore`.
 3. Push instead of polling: one Workspace Events API subscription per user on `//chat.googleapis.com/spaces/-`
    (all spaces the user is a member of; user auth), event `google.workspace.chat.message.v1.created`, scope
