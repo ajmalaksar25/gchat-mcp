@@ -27,3 +27,5 @@ Out of scope: Google's APIs and OAuth, your MCP client and its model, and SubQ's
 - Decisions and secrets are asked and answered only in direct messages, and messages from bots are ignored.
 - The local page checks a random path, `Host` and `Origin`, and its address is never in a command line. On Linux it is
   handed to the browser in a 0600 file in your home folder that is deleted after 20 seconds.
+- `gchat-mcp serve` listens on 127.0.0.1 only, needs its token on every request and checks `Host` and `Origin`. Whoever can
+  read the token file can act as you in Chat, as with `token.json`.

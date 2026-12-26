@@ -315,8 +315,8 @@ def test_a_confidential_client_keeps_working_when_a_new_key_is_added():
     auth.set_remote_source(None, "run `gchat-mcp login`")
 
 
-def test_the_local_server_starts_without_the_remote_mode_and_its_packages():
-    code = ("import sys; sys.modules['uvicorn'] = sys.modules['gchat_mcp.remote'] = None; "
+def test_the_local_servers_start_without_the_remote_mode():
+    code = ("import sys; sys.modules['gchat_mcp.remote'] = None; "
             "from gchat_mcp import cli; cli.main()")
     root = Path(__file__).resolve().parents[1]
     out = subprocess.run([sys.executable, str(root / "tests" / "smoke.py"), sys.executable, "-c", code],

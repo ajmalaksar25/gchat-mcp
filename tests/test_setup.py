@@ -103,12 +103,11 @@ def test_server_command_and_configs(tmp_path):
     installed = tmp_path / "lib/python3.13/site-packages/gchat_mcp/setup.py"
     cmd = setup.server_command(which, installed, "/home/u/.cache/uv/archive-v0/AbC")
     assert cmd == ["/opt/bin/uvx", *setup.UVX]
-    text = setup.configs(cmd, which)
-    assert "claude mcp add -s user gchat -- uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
-    assert "codex mcp add gchat -- uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
+    text = setup.configs(cmd)
+    assert "claude mcp add -s user gchat -- /opt/bin/uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
+    assert "codex mcp add gchat -- /opt/bin/uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
     block = json.loads(text[text.index("{"):text.index("}\n}") + 3])
     assert block == {"mcpServers": {"gchat": {"command": "/opt/bin/uvx", "args": [*setup.UVX]}}}
-    assert "-- /opt/bin/uvx --python" in setup.configs(cmd, lambda c: None)  # uvx not on PATH: keep the full path
 
 
 def test_server_command_source_checkout(tmp_path):
@@ -119,7 +118,7 @@ def test_server_command_source_checkout(tmp_path):
     cmd = setup.server_command(which, root / "src/gchat_mcp/setup.py", "/x/.venv")
     assert cmd == ["/opt/bin/uv", "run", "--directory", str(root), "gchat-mcp"]
     q = '"' if files.WINDOWS else "'"
-    assert f"-- uv run --directory {q}{root}{q} gchat-mcp" in setup.configs(cmd, which)  # quoted: the path has a space
+    assert f"-- /opt/bin/uv run --directory {q}{root}{q} gchat-mcp" in setup.configs(cmd)  # quoted: the path has a space
 
 
 def test_server_command_installed_tool(tmp_path):
@@ -200,12 +199,13 @@ def test_footer_not_saved_under_an_old_sign_in(tmp_path, monkeypatch, capsys):
 
 def test_configs_for_chosen_apps_only():
     cmd = ["/opt/bin/uvx", *setup.UVX]
-    which = {"uvx": "/opt/bin/uvx"}.get
-    text = setup.configs(cmd, which, ["claude-desktop", "claude-web"])
+    text = setup.configs(cmd, ["claude-desktop", "claude-web"])
     assert "Claude Desktop: merge into" in text and "needs a hosted copy" in text and setup.REMOTE_DOC in text
     assert "claude mcp add" not in text and "codex mcp add" not in text
-    assert "/opt/bin/uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in setup.configs(cmd, which, ["other"])
-    assert all(label.split()[0] in setup.configs(cmd, which) for label in setup.APPS.values())
+    assert "/opt/bin/uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in setup.configs(cmd, ["other"])
+    text = setup.configs(cmd, ["agent-app"])  # once in each agent it runs, then the app's own list
+    assert all(f"  {how}/opt/bin/uvx --python" in text for how in ("claude mcp add -s user gchat -- ", "codex mcp add gchat -- ", ""))
+    assert all(label.split()[0] in setup.configs(cmd) for label in setup.APPS.values())
 
 
 @pytest.mark.parametrize("text, want", [("all", list(setup.APPS)), ("claude-web, cursor", ["claude-web", "cursor"]),

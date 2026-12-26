@@ -172,6 +172,7 @@ APPS = {
     "claude-web": "Claude on the web or phone (claude.ai)",
     "codex": "Codex CLI",
     "cursor": "Cursor",
+    "agent-app": "An app that runs Claude Code or Codex for you",
     "other": "Another MCP app",
 }
 REMOTE_DOC = "https://github.com/ajmalaksar25/gchat-mcp/blob/main/docs/remote.md"
@@ -202,17 +203,17 @@ def choose_apps() -> list[str]:
         print(f"  Type numbers from 1 to {len(APPS)}, like 1,3.")
 
 
-def configs(cmd: list[str], which=shutil.which, apps: list[str] | None = None) -> str:
-    """Ready-to-paste setup for each app in `apps` (default: all)."""
-    head = Path(cmd[0]).name if which(Path(cmd[0]).name) == cmd[0] else cmd[0]  # short name only if PATH finds it
-    join = subprocess.list2cmdline if files.WINDOWS else shlex.join  # quotes that PowerShell and cmd both take
-    short = join([head, *cmd[1:]])
+def configs(cmd: list[str], apps: list[str] | None = None) -> str:
+    """Ready-to-paste setup for each app in `apps` (default: all). Always the full path of the command: the same Claude
+    Code or Codex settings are used by apps that do not get the shell's PATH."""
+    line = (subprocess.list2cmdline if files.WINDOWS else shlex.join)(cmd)  # quotes that PowerShell and cmd both take
+    claude, codex = f"  claude mcp add -s user {NAME} -- {line}", f"  codex mcp add {NAME} -- {line}"
     entry = json.dumps({"mcpServers": {NAME: {"command": cmd[0], "args": cmd[1:]}}}, indent=2)
     desktop = {"Darwin": "~/Library/Application Support/Claude/claude_desktop_config.json",
                "Windows": "%APPDATA%\\Claude\\claude_desktop_config.json"}.get(
                    platform.system(), "~/.config/Claude/claude_desktop_config.json")
     parts = {
-        "claude-code": ["Claude Code (run in a terminal):", f"  claude mcp add -s user {NAME} -- {short}"],
+        "claude-code": ["Claude Code (run in a terminal):", claude],
         "claude-desktop": [f"Claude Desktop: merge into {desktop} (Settings > Developer > Edit Config), then "
                            "restart it:", entry],
         "claude-web": ["Claude on the web or phone (claude.ai): it connects by URL, so it needs a hosted copy of "
@@ -220,10 +221,14 @@ def configs(cmd: list[str], which=shutil.which, apps: list[str] | None = None) -
                        "use; the project needs a billing account (a card) attached.",
                        f"  Steps: {REMOTE_DOC}", "  The Claude Desktop app can use this computer's server instead "
                        "(no hosting)."],
-        "codex": ["Codex CLI (run in a terminal):", f"  codex mcp add {NAME} -- {short}"],
+        "codex": ["Codex CLI (run in a terminal):", codex],
         "cursor": ["Cursor: merge into ~/.cursor/mcp.json (Settings > MCP > Add new server), then restart it:", entry],
+        "agent-app": ["An app that runs Claude Code or Codex for you: it uses their own settings, so add the server once "
+                      "to each of the two you use (run in a terminal):", claude, codex,
+                      "  If the app also has its own list of MCP servers for other agents, add this command there:",
+                      f"  {line}"],
         "other": ["Another MCP app: add a local (stdio) server named " + NAME + " that runs this command:",
-                  f"  {join(cmd)}", "  Most apps take it as this JSON:", entry],
+                  f"  {line}", "  Most apps take it as this JSON:", entry],
     }
     return "\n\n".join("\n".join(parts[k]) for k in (apps or list(APPS)))
 
