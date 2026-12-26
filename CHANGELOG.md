@@ -4,10 +4,15 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
-**Upgrading:** if you use the approval hook, add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to
-its matchers (README, "Approval"); otherwise the new tools send without it asking.
+**Upgrading:** if you use the approval hook, copy the new `hooks/gchat-footer.py` over yours (see Fixed), and
+add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to its matchers (README, "Approval"); otherwise
+the new tools send without it asking.
 
 ### Fixed
+- **Approval hook:** on Python 3.9, which is macOS's own `python3` and what an app started from the Dock finds, the hook
+  crashed and Claude Code went on without asking. In bypassPermissions mode writes went out unapproved.
+- Several copies of the server refreshing the Google sign-in at once: one could read a half-written `token.json`.
+- Sampling requests over HTTP go on the stream of the tool call, so clients without a separate stream answer them.
 - Windows: every command crashed at the start for lack of time zone data (`No time zone found with key UTC`). The same
   could happen in small Linux containers.
 - Approval hook: two write calls at the same moment could make it fail, and a failed hook does not ask.
@@ -16,6 +21,8 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
   attachment never see a half-written file.
 
 ### Changed
+- `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
+  without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
   classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default
   `reply_needed,unclassified`). The triage scope follows the watch scope instead of only messages addressed to me.
@@ -23,7 +30,8 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
 
 ### Added
 - `gchat-mcp serve` (opt-in): one local process serves every client session over streamable HTTP on 127.0.0.1,
-  instead of one stdio process per session. Bearer token from a mode-600 file (`~/.config/gchat-mcp/shared-token`),
+  instead of one stdio process per session, on macOS, Linux and Windows. Bearer token in a mode-600 file
+  (`~/.config/gchat-mcp/shared-token`, made on the first start),
   Host and Origin checks, a worker thread per tool call so a slow Chat call never stalls another session, and idle
   sessions freed after `--idle-minutes`. stdio is still the default and unchanged. See README "One server for many
   sessions".
@@ -74,6 +82,8 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
   assistant prompt asks about a shared key file first and uses gcloud when it is there.
 
 ### Changed
+- `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
+  without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - The Claude Code hook asks once per session per write tool instead of before every write, so "don't ask again
   for this session" works. In bypassPermissions mode it asks the first time and remembers once the call ran
   (needs the hook on PostToolUse too). `GCHAT_MCP_HOOK_ASK=always|off`; `delete_message` always asks.
@@ -96,6 +106,8 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
 - README quick start with two paths (assistant-led and manual), a hero illustration and setup diagrams.
 
 ### Changed
+- `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
+  without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - The package is published as `google-chat-mcp` (`gchat-mcp` is taken on PyPI); the command stays `gchat-mcp`.
 - MIT license.
 - Times use the local zone by default (`GCHAT_MCP_TZ`), not a hard-coded zone.

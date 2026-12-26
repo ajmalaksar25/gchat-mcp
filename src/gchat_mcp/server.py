@@ -691,7 +691,7 @@ def send_file(conversation_id: str, path: str, text: str = "", thread_id: str = 
     symbolic link as the last path component is refused; the check runs on the opened file, which is the one
     uploaded.
 
-    path: a local file, 1 byte to 200 MB (Chat also blocks some file types); the approval prompt shows its real
+    path: the full path of a local file, 1 byte to 200 MB (Chat also blocks some file types); the approval prompt shows its real
     path. text: optional message that goes with it; `@[email or full name]` mentions work as in send_message. A
     configured footer is appended once to the caption, even when `text` is blank.
     thread_id as in send_message (checked before the upload). Reads the message back and reports the attachment

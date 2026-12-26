@@ -20,5 +20,5 @@
 <text x="28" y="462" class="m" fill="#7ee2a8" font-weight="600" xml:space="preserve">Ready: signed in as you@yourcompany.com; 37 conversations found.</text>
 <text x="28" y="510" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">Last step: add the server to your AI assistant.</text>
 <text x="28" y="534" class="m" fill="#c9d1d9" xml:space="preserve">Claude Code (run in a terminal):</text>
-<text x="28" y="558" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">  claude mcp add -s user gchat -- gchat-mcp</text>
+<text x="28" y="558" class="m" fill="#e6edf3" font-weight="600" xml:space="preserve">  claude mcp add -s user gchat -- ~/.local/bin/gchat-mcp</text>
 </svg>
