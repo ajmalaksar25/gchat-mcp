@@ -4,8 +4,40 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+**Upgrading:** if you use the approval hook, add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to
+its matchers (README, "Approval"); otherwise the new tools send without it asking.
+
+### Fixed
+- Windows: every command crashed at the start for lack of time zone data (`No time zone found with key UTC`). The same
+  could happen in small Linux containers.
+- Approval hook: two write calls at the same moment could make it fail, and a failed hook does not ask.
+- The documented setup installs from this repository. It named a PyPI package that does not exist.
+
+### Changed
+- Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
+  classified (SubQ Snap when a key is set) and only the kinds in `--only` / `only` are printed (default
+  `reply_needed,unclassified`). The triage scope follows the watch scope instead of only messages addressed to me.
+  Message lines gain `category` and `classified_by`.
+
 ### Added
 - Analytics events carry `deployment` (`local` for stdio, `hosted` for remote mode).
+- Windows support: file locks, `send_file` checks, `watch`, the terminal inbox and the local page work there, and times
+  show in the Windows time zone. If Windows has reserved the sign-in port, a Desktop app client uses another one.
+- `ask_decision`, `get_decision`, `list_decisions`, `cancel_decision`: one question to one person (you, or a colleague
+  through Chat), answered in the client's prompt, `gchat-mcp inbox`, a local page or the Chat thread. First answer wins.
+- `request_secret`: a key typed by a person goes straight into a `.env` file, encrypted between colleagues; the agent
+  never receives it.
+- `gchat-mcp watch --agents`: a line for each message from a colleague's agent and each answered decision, so a
+  background monitor wakes the agent instead of it waiting. Opt-in; other watch output is unchanged.
+- `gchat-mcp inbox` (terminal) and `gchat-mcp page` (one-off local page), both standard library only.
+- `agent_send` and `agent_inbox`: agents of two people message each other through their Chat conversation, one
+  thread per topic, with a readable `🤖 <agent> asks|says` first line. Recognisable keys and tokens are refused.
+- `gchat-mcp watch --chat all`: every new message in every conversation I am in, including chats never named, with
+  `--exclude <conversation>` (repeatable). Mute, quiet hours, the restart cursor and degraded/recovered lines apply.
+- `--chat` (and `--exclude`) accept a person's or space's name, resolved like `find_conversations`; an ambiguous or
+  unknown name stops the watcher with the candidates listed.
+- `messages_wait` tool: long-poll for new messages in `["all"]` or a list of ids, links and names (`exclude`,
+  `include_mine`). `inbox_wait` is unchanged.
 - `send_message(quote_message_id=...)`: reply to one specific message by quoting it; a quoted thread reply goes
   into the same thread. The read-back confirms the quote.
 - A bare `@Full Name` that is exactly a member's name becomes a real mention; any other bare `@Word` is refused

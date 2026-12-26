@@ -1,4 +1,5 @@
 """Pure helpers: time/text rendering of Chat Message dicts and the needs-reply rules. No network."""
+import contextlib
 import os
 import re
 from datetime import datetime, timezone
@@ -16,7 +17,12 @@ def local_zone() -> ZoneInfo:
         except (ZoneInfoNotFoundError, ValueError) as e:
             raise ValueError(f"GCHAT_MCP_TZ={name!r} is not an IANA time zone such as 'Europe/Berlin'") from e
     names = [os.environ.get("TZ", "").strip().lstrip(":")]
-    names.append(os.path.realpath("/etc/localtime").partition("zoneinfo/")[2])  # macOS and Linux symlink
+    if os.name == "nt":  # Windows has its own zone names
+        import tzlocal
+        with contextlib.suppress(LookupError, OSError):
+            names.append(tzlocal.get_localzone_name())
+    else:
+        names.append(os.path.realpath("/etc/localtime").partition("zoneinfo/")[2])  # macOS and Linux symlink
     for n in filter(None, names):
         try:
             return ZoneInfo(n)

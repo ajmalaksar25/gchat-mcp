@@ -135,6 +135,7 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / "home"
     h.mkdir()
     monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setenv("USERPROFILE", str(h))  # the same on Windows
     return h
 
 
@@ -540,6 +541,23 @@ def hook(event: dict, tmp_path, **env_extra) -> dict | None:
 def send(mode="bypassPermissions", session="s1", tool="send_message", event="PreToolUse", **inp):
     return {"hook_event_name": event, "session_id": session, "permission_mode": mode,
             "tool_name": f"mcp__gchat-local__{tool}", "tool_input": {"conversation_id": "AAA", "messageText": "hi", **inp}}
+
+
+def test_hook_a_refused_call_does_not_approve_a_later_one(tmp_path):
+    ask = dict(send(tool="ask_decision"), tool_input={"question": "Ship?", "to": "dana@x.com"})
+    assert hook({**ask, "tool_use_id": "a"}, tmp_path)["permissionDecision"] == "ask"  # refused
+    local = {**ask, "tool_input": {"question": "Ship?"}, "tool_use_id": "b"}
+    hook({**local, "hook_event_name": "PostToolUse"}, tmp_path)  # asked my own user, and ran
+    assert hook({**ask, "tool_use_id": "c"}, tmp_path)["permissionDecision"] == "ask"
+    hook({**ask, "tool_use_id": "c", "hook_event_name": "PostToolUse"}, tmp_path)
+    assert hook({**ask, "tool_use_id": "d"}, tmp_path)["permissionDecision"] == "allow"
+
+
+def test_hook_without_call_ids_asks_each_time_for_tools_that_can_also_run_locally(tmp_path):
+    ask = dict(send(tool="ask_decision"), tool_input={"question": "Ship?", "to": "dana@x.com"})
+    hook(ask, tmp_path)  # refused
+    hook({**ask, "tool_input": {"question": "Ship?"}, "hook_event_name": "PostToolUse"}, tmp_path)
+    assert hook(ask, tmp_path)["permissionDecision"] == "ask"
 
 
 def test_hook_asks_once_per_session_in_bypass_mode(tmp_path):

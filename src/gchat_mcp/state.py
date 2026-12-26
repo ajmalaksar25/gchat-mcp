@@ -21,16 +21,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import fmt
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover (Windows)
-    fcntl = None
+from . import files, fmt
 
 VERSION = 1
 KEEP_DAYS = 30  # reported ids older than this are forgotten (triggers that old are outside any `since`)
 KEEP_MAX = 5000
+AGENT_KEY = "agent:"  # before the ids of agent messages, so agent_inbox and the inbox count on their own
 DEFAULT_TZ = fmt.LOCAL.key  # until the user sets one with inbox_settings
 QUIET_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 SPACE_PREFS = ("mute", "important")
@@ -38,6 +34,7 @@ SPACE_PREFS = ("mute", "important")
 
 def empty() -> dict:
     return {"version": VERSION, "reported": {}, "follow": {}, "follow_checked": {},
+            "follow_all": "", "follow_hold": {},
             "settings": {"quiet_hours": "", "tz": DEFAULT_TZ, "spaces": {}, "footer": ""}}
 
 
@@ -98,6 +95,11 @@ def is_reported(state: dict, msg: str) -> bool:
     return msg in state["reported"]
 
 
+def triggers(state: dict) -> dict:
+    """The reported ids of the inbox, without those of agent messages."""
+    return {k: v for k, v in state["reported"].items() if not k.startswith(AGENT_KEY)}
+
+
 def record(state: dict, msgs, now: datetime) -> None:
     stamp = now.astimezone(timezone.utc).isoformat()
     for m in msgs:
@@ -108,9 +110,9 @@ def record(state: dict, msgs, now: datetime) -> None:
 def prune(state: dict, now: datetime) -> None:
     cut = now - timedelta(days=KEEP_DAYS)
     rep = {k: v for k, v in state["reported"].items() if datetime.fromisoformat(v) >= cut}
-    if len(rep) > KEEP_MAX:
-        rep = dict(sorted(rep.items(), key=lambda kv: kv[1])[-KEEP_MAX:])
-    state["reported"] = rep
+    agent = {k: rep.pop(k) for k in list(rep) if k.startswith(AGENT_KEY)}  # capped apart: neither crowds the other out
+    state["reported"] = {k: v for part in (rep, agent)
+                         for k, v in sorted(part.items(), key=lambda kv: kv[1])[-KEEP_MAX:]}
 
 
 def _stamp_ok(v) -> bool:
@@ -133,6 +135,11 @@ def _normalise(d) -> dict:
     chk = d.get("follow_checked")  # followed conversation -> when it was last read successfully
     if isinstance(chk, dict):
         out["follow_checked"] = {str(k): v for k, v in chk.items() if _stamp_ok(v)}
+    if _stamp_ok(d.get("follow_all")):  # `--chat all`: everything before this was scanned
+        out["follow_all"] = d["follow_all"]
+    hold = d.get("follow_hold")  # `--chat all`: conversation -> where its unread stretch starts (failed or held)
+    if isinstance(hold, dict):
+        out["follow_hold"] = {str(k): v for k, v in hold.items() if _stamp_ok(v)}
     st = d.get("settings")
     if isinstance(st, dict):
         if isinstance(st.get("tz"), str):
@@ -198,11 +205,11 @@ class MemoryStore(Store):
 
 
 class FileStore(Store):
-    """One JSON file per user key, mode 0600 in a 0700 directory; atomic replace under an flock."""
+    """One JSON file per user key, mode 0600 in a 0700 directory; atomic replace under a file lock."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
-        self._tlock = threading.Lock()  # flock is per process+file; serialise threads too
+        self._tlock = threading.Lock()  # one lock file per user; threads queue here first
 
     def _path(self, key: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", key):
@@ -216,7 +223,7 @@ class FileStore(Store):
     def load(self, key):
         p = self._path(key)
         try:
-            return json.loads(p.read_text())
+            return json.loads(files.read_text(p))
         except FileNotFoundError:
             return empty()
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -232,7 +239,7 @@ class FileStore(Store):
             json.dump(state, f, indent=1, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, p)
+        files.replace(tmp, p)
 
     @contextlib.contextmanager
     def lock(self, key):
@@ -240,11 +247,10 @@ class FileStore(Store):
         with self._tlock:
             fd = os.open(self.root / f"{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                files.lock(fd)
                 yield
             finally:
-                os.close(fd)  # closing releases the flock
+                os.close(fd)  # closing releases the lock
 
 
 def default_root() -> Path:
