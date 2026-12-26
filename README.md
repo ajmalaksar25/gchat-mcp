@@ -45,7 +45,7 @@ Steps:
    `gchat-mcp setup --non-interactive --client-secret <that path>`
    It copies the key file into `~/.config/gchat-mcp/` and waits for my sign-in. If the sign-in fails, tell me what the output says and wait for me before you run `gchat-mcp login` again (it opens a new sign-in page).
 5. Run `gchat-mcp setup --check` again. It must say "Ready". If it does not, do what it says.
-6. Ask me where I will use it, as one question with these choices (I may pick more than one): "Here, in this assistant" (the default), "Claude Desktop app", "Claude on the web or phone (claude.ai)", "Cursor", "Codex CLI", "Something else". Map "Here, in this assistant" to the app you are running in: `claude-code`, `codex`, `claude-desktop` or `cursor` (`other` if none of these). Map the rest to `claude-desktop`, `claude-web`, `cursor`, `codex`, `other`, and run `gchat-mcp setup --print-config --for <the keys, comma-separated>`. Then do what each part says: run the `claude mcp add` or `codex mcp add` command yourself; for Claude Desktop or Cursor, copy the config file first, then merge the JSON into it and keep every server already in it. For Claude on the web or phone, tell me in one line that it needs a hosted copy (free on Google Cloud Run for personal use, but the project needs a billing account) and ask whether to set that up now or use the Claude Desktop app instead; if I say set it up, follow the steps link it prints; if I choose Claude Desktop, run `gchat-mcp setup --print-config --for claude-desktop` and set it up as above. For "Something else", ask me the app's name and add the printed command the way that app expects.
+6. Ask me where I will use it, as one question with these choices (I may pick more than one): "Here, in this assistant" (the default), "Claude Desktop app", "Claude on the web or phone (claude.ai)", "Cursor", "Codex CLI", "An app that runs Claude Code or Codex for me", "Something else". Map "Here, in this assistant" to the app you are running in: `claude-code`, `codex`, `claude-desktop` or `cursor` (`other` if none of these). Map the rest to `claude-desktop`, `claude-web`, `cursor`, `codex`, `agent-app`, `other`, and run `gchat-mcp setup --print-config --for <the keys, comma-separated>`. Then do what each part says: run the `claude mcp add` or `codex mcp add` command yourself; for Claude Desktop or Cursor, copy the config file first, then merge the JSON into it and keep every server already in it. For Claude on the web or phone, tell me in one line that it needs a hosted copy (free on Google Cloud Run for personal use, but the project needs a billing account) and ask whether to set that up now or use the Claude Desktop app instead; if I say set it up, follow the steps link it prints; if I choose Claude Desktop, run `gchat-mcp setup --print-config --for claude-desktop` and set it up as above. For "Something else", ask me the app's name and add the printed command the way that app expects.
 7. Tell me to restart you (or open a new chat) so the new server loads, and to then ask "What needs a reply in Google Chat?". That question only reads messages.
 
 At the end, tell me in two or three lines what you did and anything still left for me.
@@ -114,19 +114,23 @@ With an **External** sign-in screen in testing mode, Google ends the sign-in aft
 Every step also runs without questions, for scripts and assistants:
 `setup --non-interactive [--gcloud [--project ID]] --client-secret PATH [--footer TEXT] [--subq-key-file PATH]
 [--skip-login] [--relogin]`,
-`setup --check` (one read-only call), `setup --guide`, `setup --print-config [--for claude-code,claude-desktop,claude-web,codex,cursor,other]`, `setup --explain-subq`.
+`setup --check` (one read-only call), `setup --guide`, `setup --print-config [--for claude-code,claude-desktop,claude-web,codex,cursor,agent-app,other]`, `setup --explain-subq`.
 
 ### Requirements
 - Python 3.13+ (uv installs it for you), macOS, Linux or Windows 10/11. CI runs the full test suite on all three.
   On Windows, private files have no `0600` mode; they are protected by the access rights of your user folder.
 - An MCP client: Claude Code, Claude Desktop, Codex CLI, Cursor, or any client that runs stdio servers.
+- **Apps that run Claude Code or Codex for you** (desktop apps, SDK apps) use those agents' own MCP settings: add the
+  server once in Claude Code and once in Codex, and it is there too. If the app also has its own list of MCP servers, add
+  it there for the other agents it runs. Such apps often do not get your shell's `PATH`, so register the server with the
+  full path of its command, which is what `setup --print-config` prints. No tool needs a terminal.
 
 ### From source
 ```sh
 git clone https://github.com/ajmalaksar25/gchat-mcp && cd gchat-mcp
 uv sync
 uv run gchat-mcp setup
-claude mcp add -s user gchat -- uv run --directory "$PWD" gchat-mcp
+claude mcp add -s user gchat -- "$(which uv)" run --directory "$PWD" gchat-mcp
 ```
 
 ### Scopes requested by `login`
@@ -183,6 +187,33 @@ the `inbox_settings` tool and stored in the state file.
   messages (message text, names, conversation ids) are removed before sending.
 - Nothing else: no telemetry by default, no update checks.
 
+## One server for many sessions (opt-in)
+
+By default every client session starts its own `gchat-mcp` over stdio. With dozens of sessions open that is dozens of
+Python processes (about 70 MB each on macOS). `gchat-mcp serve` runs one process for all of them, over streamable
+HTTP on `127.0.0.1` only. It acts as the one user who ran `gchat-mcp login`, like every stdio process does.
+
+```sh
+gchat-mcp serve [--port 8757] [--token-file PATH] [--idle-minutes 10]
+```
+
+- Every request needs `Authorization: Bearer <token>` (constant-time compare; the token is never logged). The first start
+  makes the token in `~/.config/gchat-mcp/shared-token` (mode 600; it does not start when others can read it). `Host` must be
+  `127.0.0.1:<port>` or `localhost:<port>` and no `Origin` header is accepted, so a web page cannot reach it.
+- Client config: type `http`, url `http://127.0.0.1:8757/mcp`, keep the server name you use today (tool names do
+  not change). In Claude Code, `headersHelper` can print the header from the token file, so the token is never in a
+  config file: `"headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat ~/.config/gchat-mcp/shared-token)\""`.
+  On Windows: `"headersHelper": "powershell -NoProfile -Command \"@{Authorization='Bearer '+(Get-Content $HOME/.config/gchat-mcp/shared-token)} | ConvertTo-Json\""`.
+  In Codex: `url` and `bearer_token_env_var` in `~/.codex/config.toml`; the app that runs Codex must have that variable.
+- Tool calls run in worker threads, so a slow call in one session does not hold up another. A session whose
+  client is gone is freed after `--idle-minutes`, and its long poll (`inbox_wait`, `messages_wait`) stops then.
+- Keep it running with a LaunchAgent (`KeepAlive`), a systemd user service or, on Windows, Task Scheduler (at log on). A
+  second copy on the same port ends at once. After a restart the clients' old sessions answer 404, and Claude Code and
+  Codex start a new one by themselves.
+- Its working folder is not your project's: give `send_file` a full path.
+- Settings are read once by the server (`GCHAT_MCP_TZ`, `GCHAT_MCP_FOOTER`, `SUBQ_API_KEY`, ...): set them in the
+  server's environment, not in a client config.
+
 ## Approval (optional client hook)
 The server itself never asks for approval; the MCP client decides. The server can add a footer on its own (see
 Message footer below). In Claude Code, `hooks/gchat-footer.py` handles approval for every write tool:
@@ -226,7 +257,10 @@ with your own user name: `uv run --no-project --python 3.13 C:/Users/<you>/.clau
 **Upgrading?** Add `agent_send`, `ask_decision`, `request_secret` and `cancel_decision` to the matchers you already
 have, or these new tools send without the hook asking.
 
-Other clients: use their own approval setting for MCP tool calls.
+**Apps that run Claude Code for you** use the same hook when they load your user settings, in bypassPermissions mode too:
+its question then comes to the app, which shows it to you. The hook needs Python 3.9 or later as `python3`.
+
+Other clients, Codex too: use their own approval setting for MCP tool calls.
 
 ## Usage analytics (opt-in)
 For the person who runs the server and wants to see how their assistants use it: which tools are called, how
@@ -234,7 +268,7 @@ often, how long they take and which fail, in [PostHog MCP Analytics](https://pos
 Off by default; nothing is sent without a key.
 
 ```sh
-claude mcp add -s user -e GCHAT_MCP_POSTHOG_KEY=phc_... gchat -- gchat-mcp
+claude mcp add -s user -e GCHAT_MCP_POSTHOG_KEY=phc_... gchat -- "$(which gchat-mcp)"
 # installed with: uv tool install --python 3.13 'google-chat-mcp[analytics] @ git+https://github.com/ajmalaksar25/gchat-mcp'
 # from a checkout: uv sync --extra analytics, then run as usual with the variable set
 ```
