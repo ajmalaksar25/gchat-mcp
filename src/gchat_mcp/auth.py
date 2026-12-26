@@ -48,6 +48,11 @@ def set_remote_source(source, relogin: str) -> None:
     _remote_source, _relogin = source, relogin
 
 
+def is_remote() -> bool:
+    """True when this process serves other people over HTTP, so nothing about them belongs on its own disk."""
+    return _remote_source is not None
+
+
 def relogin_hint() -> str:
     """The next step that grants missing scopes or a fresh sign-in, for this mode."""
     return _relogin

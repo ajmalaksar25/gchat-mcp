@@ -11,14 +11,13 @@ from contextlib import contextmanager
 import requests
 from google.auth.transport.requests import AuthorizedSession
 
-from . import auth, fmt
+from . import auth, fmt, names
 
 CHAT = "https://chat.googleapis.com/v1"
 _sessions: dict[str, AuthorizedSession] = {}
 _identities: dict[str, dict] = {}
 _lock = threading.Lock()
 _people: dict[tuple[str, str], dict] = {}  # (grant, user id): what one user may see of a profile, another may not
-_labels: dict[str, str] = {}
 
 
 _call_box: contextvars.ContextVar[dict | None] = contextvars.ContextVar("gchat_call_box", default=None)
@@ -47,6 +46,7 @@ def call():
         yield
     finally:
         _call_box.reset(token)
+        names.save()
 
 
 def _session_for() -> tuple[AuthorizedSession, str]:
@@ -259,21 +259,30 @@ def who(user) -> str:
     return person(user)["name"]
 
 
-def label(space: dict) -> str:
-    """Space display name, or the other members' names for DMs / group chats."""
-    if space.get("displayName"):
-        return space["displayName"]
-    n = space["name"]
-    key = f"{me_id()}\0{n}"  # the label leaves out "me", so it differs per signed-in user (remote mode)
-    if key not in _labels:
-        try:
-            ms, _ = paginate(f"{n}/members", "memberships", "spaces.members.list", {"pageSize": 20}, 20)
-            names = [who(m["member"]) for m in ms
-                     if m.get("member", {}).get("type") != "BOT" and fmt.uid(m.get("member")) != me_id()]
-            _labels[key] = ", ".join(names) or "(no other members)"
-        except ApiError as e:
-            return f"{n} (members unreadable: HTTP {e.status})"
-    return _labels[key]
+def _member_count(space: dict) -> int | None:
+    return space.get("membershipCount", {}).get("joinedDirectHumanUserCount")
+
+
+def known_label(space: dict) -> str | None:
+    """The name of a conversation when that needs no request, else None."""
+    return space.get("displayName") or names.get(me_id(), space["name"], _member_count(space))
+
+
+def label(space: dict, fresh: bool = False) -> str:
+    """Space display name, or the other members' names for DMs / group chats. `fresh`: read those names again."""
+    known = known_label(space)
+    if known and (space.get("displayName") or not fresh):
+        return known
+    n, me = space["name"], me_id()
+    try:
+        ms, _ = paginate(f"{n}/members", "memberships", "spaces.members.list", {"pageSize": 20}, 20)
+    except ApiError as e:
+        return known or f"{n} (members unreadable: HTTP {e.status})"
+    others = [who(m["member"]) for m in ms
+              if m.get("member", {}).get("type") != "BOT" and fmt.uid(m.get("member")) != me]
+    text = ", ".join(others) or "(no other members)"
+    names.put(me, n, text, _member_count(space), keep="Unknown" not in others)  # a profile that failed to load
+    return text
 
 
 def messages(space: str, since: str = "", thread: str = "", cap: int = 500,
@@ -299,6 +308,8 @@ def search(flt: str, token: str = "") -> tuple[list[dict], str]:
 
 def spaces() -> tuple[list[dict], bool]:
     s, trunc = paginate("spaces", "spaces", "spaces.list", {"pageSize": 1000}, 3000)
+    if not trunc:
+        names.listed(me_id(), {x["name"] for x in s})
     return sorted(s, key=lambda x: x.get("lastActiveTime", ""), reverse=True), trunc
 
 

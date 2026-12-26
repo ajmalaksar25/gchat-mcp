@@ -19,8 +19,12 @@ the new tools send without it asking.
 - The documented setup installs from this repository. It named a PyPI package that does not exist.
 - `get_attachment` writes the saved file whole (temp file, then rename), so two callers fetching the same
   attachment never see a half-written file.
+- `find_conversations` says when it could not check every DM and group chat, also when it found nothing.
 
 ### Changed
+- Finding a DM or group chat by name no longer reads the members of up to 60 conversations in every new session: the
+  names are kept in `~/.cache/gchat-mcp/names/`. A repeated lookup now goes on past the 60 most recent ones.
+- `read_conversation`, `search_messages` and `list_members` take a name, email or Google Chat link as well as an id.
 - Tools that answer in plain text no longer publish an output schema, so the tool list is smaller. The text they
   return is unchanged.
 - `search_messages` covers your whole history instead of the last 7 days, and takes `before`. The last 7 days are still

@@ -48,6 +48,7 @@ def srv(monkeypatch, tmp_path):
     chat._identities.clear()
     monkeypatch.setattr(chat, "time", type("T", (), {"sleep": staticmethod(lambda t: None)}))
     monkeypatch.setattr(chat, "label", lambda sp: sp.get("displayName") or "DM " + sp["name"][-3:])
+    monkeypatch.setattr(chat, "known_label", chat.label)
     monkeypatch.setattr(chat, "who", who)
     monkeypatch.setenv("GCHAT_MCP_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv("GCHAT_MCP_STATE", raising=False)
