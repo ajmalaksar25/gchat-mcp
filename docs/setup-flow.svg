@@ -55,7 +55,7 @@
   <text x="600" y="224" text-anchor="middle" class="ui s mute">client_secret_....json in your Downloads folder</text>
 
   <!-- lane 2 -->
-  <text x="40" y="292" class="ui lane ink">In the terminal · <tspan font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="500">uvx --python 3.13 google-chat-mcp setup</tspan> (or your AI assistant runs it)</text>
+  <text x="40" y="292" class="ui lane ink">In the terminal · <tspan font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="500">gchat-mcp setup</tspan> (or your AI assistant runs it)</text>
   <g class="ui">
     <g transform="translate(40,312)">
       <rect width="260" height="110" rx="12" fill="#ffffff" stroke="#d0d7de"/>

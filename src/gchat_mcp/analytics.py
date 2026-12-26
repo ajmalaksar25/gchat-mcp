@@ -74,7 +74,7 @@ def enable(server, deployment: str = "local"):
         from posthog.mcp.types import MCPAnalyticsOptions
     except ImportError:
         print(f"gchat-mcp: {KEY_ENV} is set but the analytics extra is not installed; run it as "
-              "`uvx --from 'google-chat-mcp[analytics]' gchat-mcp` (or `uv sync --extra analytics`). "
+              "`uv tool install --python 3.13 'google-chat-mcp[analytics] @ git+https://github.com/ajmalaksar25/gchat-mcp'` (or `uv sync --extra analytics`). "
               "Analytics stay off.", file=sys.stderr, flush=True)
         return None
     client = Posthog(k, host=os.environ.get(HOST_ENV, "").strip() or DEFAULT_HOST)

@@ -16,7 +16,7 @@ import webbrowser
 from importlib import resources
 from pathlib import Path
 
-from . import auth, gcloud
+from . import auth, files, gcloud
 
 C = "https://console.cloud.google.com"
 AVATAR = "https://developers.google.com/chat/images/quickstart-app-avatar.png"
@@ -61,7 +61,9 @@ SUBQ = (
     "or set GCHAT_TRIAGE_SNAP=off."
 )
 NAME = "gchat"  # the server's name in each client's config
-UVX = ["--python", "3.13", "google-chat-mcp"]  # uv does not pick a Python by requires-python; macOS ships 3.9
+# from the repository: the package is not on PyPI, and nobody should run whatever appears there under this name
+SOURCE = "git+https://github.com/ajmalaksar25/gchat-mcp"
+UVX = ["--python", "3.13", "--from", SOURCE, "google-chat-mcp"]  # uv does not pick a Python by requires-python; macOS ships 3.9
 
 
 class Stop(SystemExit):
@@ -69,7 +71,7 @@ class Stop(SystemExit):
 
 
 def prompt_text() -> str:
-    return resources.files(__package__).joinpath("agent_prompt.md").read_text()
+    return resources.files(__package__).joinpath("agent_prompt.md").read_text(encoding="utf-8")
 
 
 def clean_path(raw: str) -> Path:
@@ -77,7 +79,7 @@ def clean_path(raw: str) -> Path:
     s = raw.strip()
     if len(s) > 1 and s[0] == s[-1] and s[0] in "'\"":
         s = s[1:-1]
-    return Path(s.replace("\\ ", " ")).expanduser()
+    return Path(s if files.WINDOWS else s.replace("\\ ", " ")).expanduser()
 
 
 def client_kind(data) -> str:
@@ -109,7 +111,7 @@ def client_id(data) -> str:
 def store_client(src: Path) -> str:
     """Validate and copy the client file to the config dir (0600); returns its kind."""
     try:
-        data = json.loads(src.read_text())
+        data = json.loads(src.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Stop(f"No file at {src}. Check the name in your Downloads folder and try again.") from None
     except (OSError, ValueError) as e:
@@ -141,7 +143,8 @@ def copy(text: str) -> bool:
     if not cmd:
         return False
     try:
-        return subprocess.run(cmd, input=text.encode(), timeout=5).returncode == 0
+        # clip reads anything but UTF-16 as the old code page
+        return subprocess.run(cmd, input=text.encode("utf-16" if cmd == ["clip"] else "utf-8"), timeout=5).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -202,10 +205,12 @@ def choose_apps() -> list[str]:
 def configs(cmd: list[str], which=shutil.which, apps: list[str] | None = None) -> str:
     """Ready-to-paste setup for each app in `apps` (default: all)."""
     head = Path(cmd[0]).name if which(Path(cmd[0]).name) == cmd[0] else cmd[0]  # short name only if PATH finds it
-    short = shlex.join([head, *cmd[1:]])
+    join = subprocess.list2cmdline if files.WINDOWS else shlex.join  # quotes that PowerShell and cmd both take
+    short = join([head, *cmd[1:]])
     entry = json.dumps({"mcpServers": {NAME: {"command": cmd[0], "args": cmd[1:]}}}, indent=2)
-    desktop = ("~/Library/Application Support/Claude/claude_desktop_config.json" if platform.system() == "Darwin"
-               else "~/.config/Claude/claude_desktop_config.json")
+    desktop = {"Darwin": "~/Library/Application Support/Claude/claude_desktop_config.json",
+               "Windows": "%APPDATA%\\Claude\\claude_desktop_config.json"}.get(
+                   platform.system(), "~/.config/Claude/claude_desktop_config.json")
     parts = {
         "claude-code": ["Claude Code (run in a terminal):", f"  claude mcp add -s user {NAME} -- {short}"],
         "claude-desktop": [f"Claude Desktop: merge into {desktop} (Settings > Developer > Edit Config), then "
@@ -218,7 +223,7 @@ def configs(cmd: list[str], which=shutil.which, apps: list[str] | None = None) -
         "codex": ["Codex CLI (run in a terminal):", f"  codex mcp add {NAME} -- {short}"],
         "cursor": ["Cursor: merge into ~/.cursor/mcp.json (Settings > MCP > Add new server), then restart it:", entry],
         "other": ["Another MCP app: add a local (stdio) server named " + NAME + " that runs this command:",
-                  f"  {shlex.join(cmd)}", "  Most apps take it as this JSON:", entry],
+                  f"  {join(cmd)}", "  Most apps take it as this JSON:", entry],
     }
     return "\n\n".join("\n".join(parts[k]) for k in (apps or list(APPS)))
 
@@ -410,8 +415,8 @@ def sign_in(args, interactive: bool) -> None:
 def options(args, interactive: bool) -> None:
     if args.subq_key_file:
         try:
-            key = clean_path(args.subq_key_file).read_text().strip()
-        except OSError as e:
+            key = clean_path(args.subq_key_file).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeDecodeError) as e:
             raise Stop(f"Could not read the SubQ key file ({e}). Save the key in a file and give its path.") from None
     elif interactive and not auth_key_present():
         print("\n" + SUBQ)

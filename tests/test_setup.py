@@ -1,10 +1,10 @@
 import json
-import stat
 from pathlib import Path
 
 import pytest
 
-from gchat_mcp import auth, chat, setup
+from gchat_mcp import auth, chat, files, setup
+from tests.modes import has_mode
 
 README = Path(__file__).resolve().parents[1] / "README.md"
 
@@ -13,7 +13,8 @@ README = Path(__file__).resolve().parents[1] / "README.md"
     ("  ~/Downloads/client_secret_1.json \n", Path.home() / "Downloads/client_secret_1.json"),
     ("'/tmp/My Files/c.json'", Path("/tmp/My Files/c.json")),  # pasted with quotes
     ('"/tmp/a b.json"', Path("/tmp/a b.json")),
-    ("/tmp/My\\ Files/c.json", Path("/tmp/My Files/c.json")),  # dragged into a macOS terminal
+    pytest.param("/tmp/My\\ Files/c.json", Path("/tmp/My Files/c.json"),  # dragged into a macOS terminal
+                 marks=pytest.mark.skipif(files.WINDOWS, reason="a backslash separates folders there")),
 ])
 def test_clean_path(raw, want):
     assert setup.clean_path(raw) == want
@@ -33,7 +34,7 @@ def test_store_client_copies_private(tmp_path, monkeypatch):
     src.write_text(json.dumps({"installed": {"client_id": "9.apps", "client_secret": "s"}}))
     assert setup.store_client(src) == "desktop"
     assert json.loads(auth.CLIENT.read_text())["installed"]["client_id"] == "9.apps"
-    assert stat.S_IMODE(auth.CLIENT.stat().st_mode) == 0o600
+    assert has_mode(auth.CLIENT, 0o600)
 
 
 def test_store_client_in_place_is_made_private(tmp_path, monkeypatch):
@@ -41,7 +42,7 @@ def test_store_client_in_place_is_made_private(tmp_path, monkeypatch):
     auth.CLIENT.write_text(json.dumps({"installed": {"client_id": "1.apps"}}))
     auth.CLIENT.chmod(0o644)
     setup.store_client(auth.CLIENT)
-    assert stat.S_IMODE(auth.CLIENT.stat().st_mode) == 0o600
+    assert has_mode(auth.CLIENT, 0o600)
 
 
 def test_new_client_forces_a_new_sign_in(tmp_path, monkeypatch):
@@ -101,12 +102,12 @@ def test_server_command_and_configs(tmp_path):
     which = {"uvx": "/opt/bin/uvx", "uv": "/opt/bin/uv"}.get
     installed = tmp_path / "lib/python3.13/site-packages/gchat_mcp/setup.py"
     cmd = setup.server_command(which, installed, "/home/u/.cache/uv/archive-v0/AbC")
-    assert cmd == ["/opt/bin/uvx", "--python", "3.13", "google-chat-mcp"]
+    assert cmd == ["/opt/bin/uvx", *setup.UVX]
     text = setup.configs(cmd, which)
-    assert "claude mcp add -s user gchat -- uvx --python 3.13 google-chat-mcp" in text
-    assert "codex mcp add gchat -- uvx --python 3.13 google-chat-mcp" in text
+    assert "claude mcp add -s user gchat -- uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
+    assert "codex mcp add gchat -- uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in text
     block = json.loads(text[text.index("{"):text.index("}\n}") + 3])
-    assert block == {"mcpServers": {"gchat": {"command": "/opt/bin/uvx", "args": ["--python", "3.13", "google-chat-mcp"]}}}
+    assert block == {"mcpServers": {"gchat": {"command": "/opt/bin/uvx", "args": [*setup.UVX]}}}
     assert "-- /opt/bin/uvx --python" in setup.configs(cmd, lambda c: None)  # uvx not on PATH: keep the full path
 
 
@@ -117,7 +118,8 @@ def test_server_command_source_checkout(tmp_path):
     which = {"uvx": "/opt/bin/uvx", "uv": "/opt/bin/uv"}.get
     cmd = setup.server_command(which, root / "src/gchat_mcp/setup.py", "/x/.venv")
     assert cmd == ["/opt/bin/uv", "run", "--directory", str(root), "gchat-mcp"]
-    assert f"-- uv run --directory '{root}' gchat-mcp" in setup.configs(cmd, which)  # quoted: the path has a space
+    q = '"' if files.WINDOWS else "'"
+    assert f"-- uv run --directory {q}{root}{q} gchat-mcp" in setup.configs(cmd, which)  # quoted: the path has a space
 
 
 def test_server_command_installed_tool(tmp_path):
@@ -128,7 +130,7 @@ def test_server_command_installed_tool(tmp_path):
 
 
 def test_prog():
-    assert setup.prog("/home/u/.cache/uv/archive-v0/AbC") == "uvx --python 3.13 google-chat-mcp"
+    assert setup.prog("/home/u/.cache/uv/archive-v0/AbC") == "uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp"
     assert setup.prog("/home/u/.local/share/uv/tools/google-chat-mcp") == "gchat-mcp"
 
 
@@ -156,7 +158,7 @@ def test_non_interactive_without_key_file_stops(tmp_path, monkeypatch, capsys):
 
 def test_agent_prompt_is_the_readme_copy():
     """The README's copy block and `setup --agent-prompt` are the same text."""
-    readme = README.read_text()
+    readme = README.read_text(encoding="utf-8")
     start = readme.index("<!-- agent-prompt:start -->")
     block = readme[start:readme.index("<!-- agent-prompt:end -->")]
     body = block[block.index("```text\n") + 8:block.rindex("```")]
@@ -197,12 +199,12 @@ def test_footer_not_saved_under_an_old_sign_in(tmp_path, monkeypatch, capsys):
 
 
 def test_configs_for_chosen_apps_only():
-    cmd = ["/opt/bin/uvx", "--python", "3.13", "google-chat-mcp"]
+    cmd = ["/opt/bin/uvx", *setup.UVX]
     which = {"uvx": "/opt/bin/uvx"}.get
     text = setup.configs(cmd, which, ["claude-desktop", "claude-web"])
     assert "Claude Desktop: merge into" in text and "needs a hosted copy" in text and setup.REMOTE_DOC in text
     assert "claude mcp add" not in text and "codex mcp add" not in text
-    assert "/opt/bin/uvx --python 3.13 google-chat-mcp" in setup.configs(cmd, which, ["other"])
+    assert "/opt/bin/uvx --python 3.13 --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp" in setup.configs(cmd, which, ["other"])
     assert all(label.split()[0] in setup.configs(cmd, which) for label in setup.APPS.values())
 
 

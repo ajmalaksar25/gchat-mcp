@@ -90,8 +90,15 @@ def login() -> None:
     start = time.monotonic()
     try:
         # Fixed port: a Web client only accepts a registered redirect (http://localhost:53682/); Desktop accepts any.
-        creds = flow.run_local_server(port=53682, prompt="consent", timeout_seconds=LOGIN_SECONDS,
-                                      authorization_prompt_message="If no browser opened, open this link: {url}")
+        ask = dict(prompt="consent", timeout_seconds=LOGIN_SECONDS,
+                   authorization_prompt_message="If no browser opened, open this link: {url}")
+        try:
+            creds = flow.run_local_server(port=53682, **ask)
+        except PermissionError:  # Windows sets blocks of ports aside (Hyper-V, WSL, Docker), other ones after a restart
+            if flow.client_type != "installed":
+                raise SystemExit("Windows has reserved port 53682, which a Web client needs. Restart the computer and "
+                                 "try again, or use a Desktop app client (`gchat-mcp setup --guide`, step 5).") from None
+            creds = flow.run_local_server(port=0, **ask)
     except WSGITimeoutError:  # also raised at once when anything but Google's redirect reaches the port
         if time.monotonic() - start >= LOGIN_SECONDS:
             raise SystemExit("Sign-in was not finished within 10 minutes. Run `gchat-mcp login` and try again.") from None
