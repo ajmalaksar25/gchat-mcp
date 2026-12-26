@@ -1,7 +1,10 @@
 """`gchat-mcp serve`: the shared loopback server, run for real (uvicorn on a spare port, real MCP HTTP clients)
 with Chat behind tests/transport.ChatServer. stdio behaviour is covered by every other test file."""
+import json
 import os
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -13,8 +16,10 @@ import pytest
 import uvicorn
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.types import ElicitResult, Implementation
 
-from gchat_mcp import chat, follow, server, shared
+from gchat_mcp import chat, decisions, files, follow, server, shared
+from tests.modes import has_mode
 from tests.test_triage import SINCE, dm, put, sampler, srv  # noqa: F401 (srv is a fixture)
 
 TOKEN = "t" * 40
@@ -53,9 +58,10 @@ def serve(srv, monkeypatch, tmp_path):
 
 
 @asynccontextmanager
-async def session(port, token=TOKEN, sampling=None):
+async def session(port, token=TOKEN, sampling=None, name="test", answer=None):
     async with streamablehttp_client(f"http://127.0.0.1:{port}/mcp", headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
-        async with ClientSession(r, w, sampling_callback=sampling) as c:
+        async with ClientSession(r, w, sampling_callback=sampling, elicitation_callback=answer,
+                                 client_info=Implementation(name=name, version="1")) as c:
             await c.initialize()
             yield c
 
@@ -66,25 +72,30 @@ def text(res):
 
 
 # --- the token file
-def test_token_file_must_exist_be_private_and_long(tmp_path):
+def test_the_first_start_makes_a_private_token_and_later_ones_keep_it(tmp_path, capsys):
+    p = tmp_path / "new" / "tok"
+    token = shared.read_token(p)
+    assert len(token) >= shared.MIN_TOKEN and has_mode(p, 0o600)
+    assert shared.read_token(p) == token
+    assert token not in "".join(capsys.readouterr())
+
+
+def test_a_token_file_must_be_private_long_and_readable(tmp_path):
     p = tmp_path / "tok"
-    with pytest.raises(SystemExit, match="No token file"):
-        shared.read_token(p)
     p.write_text(TOKEN)
     os.chmod(p, 0o644)
-    with pytest.raises(SystemExit, match="chmod 600") as e:
-        shared.read_token(p)
-    assert TOKEN not in str(e.value)
+    if not files.WINDOWS:  # no such modes there
+        with pytest.raises(SystemExit, match="chmod 600") as e:
+            shared.read_token(p)
+        assert TOKEN not in str(e.value)
     os.chmod(p, 0o600)
     assert shared.read_token(p) == TOKEN
     p.write_text("short\n")
     with pytest.raises(SystemExit, match="shorter than"):
         shared.read_token(p)
-
-
-def test_serve_refuses_to_start_without_a_token_file(tmp_path):
-    with pytest.raises(SystemExit, match="No token file"):
-        shared.main(["--token-file", str(tmp_path / "none")])
+    p.write_text(TOKEN, encoding="utf-16")  # what `>` writes in Windows PowerShell
+    with pytest.raises(SystemExit, match="Delete it"):
+        shared.read_token(p)
 
 
 # --- who may connect
@@ -134,6 +145,82 @@ def test_two_sessions_at_once_keep_their_own_sampling_and_results(serve):
             tg.start_soon(one, "B", port)
     anyio.run(go)
     assert got == {"A": "draft A", "B": "draft B"}
+
+
+@pytest.fixture
+def pages(monkeypatch, tmp_path):
+    """Decisions in a temporary folder; the pages that would have opened."""
+    monkeypatch.setenv("GCHAT_MCP_DECISIONS_DIR", str(tmp_path / "decisions"))
+    opened = []
+    monkeypatch.setattr(decisions, "open_page", lambda d: opened.append(d.question))  # None: there is no browser
+    return opened
+
+
+def test_sessions_keep_their_own_name_and_prompt(serve, pages):
+    async def yes(ctx, params):
+        await anyio.sleep(server.REFLEX + 0.2)  # a person reads first
+        return ElicitResult(action="accept", content={"answer": params.requestedSchema["properties"]["answer"]["enum"][0]})
+    got = {}
+
+    async def one(port, name, answer):
+        async with session(port, name=name, answer=answer) as c:
+            r = await c.call_tool("ask_decision", {"question": f"{name}?", "options": ["Yes", "No"], "wait_seconds": 5})
+            got[name] = r.structuredContent
+
+    async def go():
+        port = serve()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(one, port, "claude-code", yes)
+            tg.start_soon(one, port, "claude-ai", None)
+    anyio.run(go)
+    assert (got["claude-code"]["choice"], got["claude-code"]["via"]) == ("Yes", "prompt")
+    assert got["claude-ai"]["status"] == "open" and pages == ["claude-ai?"]
+    assert {decisions.get(d["id"]).asked_by for d in got.values()} == set(got)
+
+
+def test_no_page_opens_for_a_session_that_ended_while_its_prompt_was_shown(serve, pages):
+    shown = threading.Event()
+
+    async def never(ctx, params):
+        shown.set()
+        await anyio.sleep_forever()
+
+    async def go():
+        port = serve(idle_minutes=0.02)  # 1.2 s
+
+        async def one():
+            async with session(port, answer=never) as c:
+                await c.call_tool("ask_decision", {"question": "Ship?", "options": ["Yes", "No"], "wait_seconds": 60})
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(one)
+            with anyio.fail_after(10):
+                while not shown.is_set():
+                    await anyio.sleep(0.05)
+            await anyio.sleep(server.REFLEX)
+            tg.cancel_scope.cancel()
+        with anyio.fail_after(10):
+            while server.mcp.session_manager._server_instances:
+                await anyio.sleep(0.05)
+        await anyio.sleep(0.5)
+    anyio.run(go)
+    assert pages == []
+
+
+def test_the_question_to_the_clients_model_comes_on_the_calls_own_stream(serve):
+    """A client need not open the separate GET stream; a question sent there would wait for its timeout."""
+    url = f"http://127.0.0.1:{serve()}/mcp"
+    head = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
+
+    def body(id_, method, **params):
+        return {"jsonrpc": "2.0", "id": id_, "method": method, "params": params}
+    with httpx.Client(headers=head, timeout=10) as c:
+        r = c.post(url, json=body(1, "initialize", protocolVersion="2025-06-18", capabilities={"sampling": {}},
+                                  clientInfo={"name": "x", "version": "1"}))
+        c.headers["Mcp-Session-Id"] = r.headers["mcp-session-id"]
+        c.post(url, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        with c.stream("POST", url, json=body(2, "tools/call", name="inbox_triage", arguments={"since": SINCE})) as r:
+            first = next(json.loads(x[5:]) for x in r.iter_lines() if x.startswith("data: {"))
+    assert first["method"] == "sampling/createMessage"
 
 
 def test_a_long_poll_sends_progress_to_its_own_session(serve):
@@ -244,6 +331,76 @@ def test_a_live_idle_session_is_kept_and_a_closed_one_is_forgotten(serve):
                    headers={"Authorization": f"Bearer {TOKEN}", "Mcp-Session-Id": sid,
                             "Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
     assert r.status_code == 404  # a client starts a new session on 404 (MCP spec)
+
+
+# --- the command itself, as its own process
+@pytest.fixture
+def command(tmp_path):
+    """(port, start): start() runs `gchat-mcp serve` there; with wait, once it listens."""
+    env = {**os.environ, "PYTHONPATH": str(shared.Path(server.__file__).parents[1]), "GCHAT_MCP_STATE": "memory"}
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    token, started = tmp_path / "tok", []
+    token.write_text(TOKEN)
+    os.chmod(token, 0o600)
+
+    def start(wait=True):
+        p = subprocess.Popen([sys.executable, "-m", "gchat_mcp.cli", "serve", "--port", str(port), "--token-file", str(token)],
+                             env=env, stderr=subprocess.DEVNULL)
+        started.append(p)
+        for _ in range(300 if wait else 0):
+            if listens(port):
+                break
+            time.sleep(0.1)
+        return p
+    yield port, start
+    for p in started:
+        p.kill()
+        p.wait(10)
+
+
+def listens(port):
+    with socket.socket() as s:
+        s.settimeout(3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def test_a_second_copy_ends_and_a_restart_with_a_client_connected_is_quick(command):
+    port, start = command
+    url = f"http://127.0.0.1:{port}/mcp"
+    p = start()
+
+    def ping(c):
+        return c.post(url, json={"jsonrpc": "2.0", "id": 2, "method": "ping"}).status_code
+    with httpx.Client(headers={"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}, timeout=10) as c:
+        r = c.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}}})
+        c.headers["Mcp-Session-Id"] = r.headers["mcp-session-id"]
+        assert start(wait=False).wait(30) != 0  # the port is taken
+        assert ping(c) == 200  # and the first copy did not notice
+        with c.stream("GET", url):  # the stream clients keep open
+            p.terminate()
+            p.wait(10)
+        start()
+        assert ping(c) == 404  # which tells the client to start a new session
+
+
+def test_it_keeps_listening_when_clients_reset_their_connections(command):
+    port, start = command
+    start()
+    stop = time.monotonic() + 5
+
+    def reset():
+        while time.monotonic() < stop:
+            with socket.socket() as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if files.WINDOWS else "ii", 1, 0))
+                s.settimeout(2)
+                s.connect_ex(("127.0.0.1", port))
+    ts = [threading.Thread(target=reset) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert listens(port)
 
 
 # --- shared files, and stdio as before

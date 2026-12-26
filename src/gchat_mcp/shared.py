@@ -6,12 +6,14 @@ process (and its imports) each; this serves them all from one. It is not a hoste
 - It binds 127.0.0.1 only. A web page cannot reach it: Host must be 127.0.0.1:<port> or localhost:<port> and no
   Origin header is accepted (DNS-rebinding protection of the MCP SDK).
 - Every request needs `Authorization: Bearer <token>`, compared in constant time. The token is read from a file
-  that only you can read (mode 600) and is never logged or printed. Without that file the server does not start.
+  that only you can read (mode 600), made on the first start, and is never logged or printed.
 - It uses the same Google sign-in as stdio (`gchat-mcp login`) and acts as that one user, like every stdio process.
 """
 import argparse
 import hmac
 import os
+import secrets
+import sys
 from pathlib import Path
 
 import uvicorn
@@ -19,7 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import Response
 
-from . import analytics, auth, server
+from . import analytics, auth, files, server
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8757
@@ -28,17 +30,25 @@ MIN_TOKEN = 32
 
 
 def read_token(path: Path) -> str:
-    """The bearer token in `path`; SystemExit saying what to fix when the file is missing, shared or too weak."""
+    """The bearer token in `path`, made on the first start; SystemExit saying what to fix when the file is unreadable,
+    shared or too weak."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(secrets.token_urlsafe(32))
+        print(f"Made the token file {path}", file=sys.stderr)
+    except FileExistsError:
+        pass
     except OSError as e:
-        raise SystemExit(f"No token file {path} ({e.strerror}). Create it: "
-                         f"umask 077; openssl rand -base64 32 > {path}") from None
-    with os.fdopen(fd) as f:
-        st = os.fstat(f.fileno())
-        if st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise SystemExit(f"{path} must be owned by you and readable only by you: chmod 600 {path}")
-        token = f.read().strip()
+        raise SystemExit(f"Cannot make the token file {path} ({e.strerror}).") from None
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            if not files.WINDOWS and (st.st_uid != os.getuid() or st.st_mode & 0o077):  # no such modes there: SECURITY.md
+                raise SystemExit(f"{path} must be owned by you and readable only by you: chmod 600 {path}")
+            token = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:  # not UTF-8: what `>` writes in Windows PowerShell
+        raise SystemExit(f"Cannot read the token file {path} ({e}). Delete it: the next start makes a new one.") from None
     if len(token) < MIN_TOKEN:
         raise SystemExit(f"The token in {path} is shorter than {MIN_TOKEN} characters.")
     return token
@@ -81,8 +91,10 @@ def main(argv: list[str]) -> int:
     a = p.parse_args(argv)
     app = build_app(read_token(a.token_file.expanduser()), a.port, a.idle_minutes)
     ph = analytics.enable(server.mcp)
+    # Windows: asyncio's default loop there stops listening for good once a client resets a connection it was accepting
+    loop = "asyncio:SelectorEventLoop" if files.WINDOWS else "auto"
     try:
-        uvicorn.run(app, host=HOST, port=a.port, log_level="warning", access_log=False, server_header=False)
+        uvicorn.run(app, host=HOST, port=a.port, loop=loop, log_level="warning", access_log=False, server_header=False)
     finally:
         if ph:
             ph.shutdown()

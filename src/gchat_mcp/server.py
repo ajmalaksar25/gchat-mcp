@@ -21,10 +21,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import BaseModel
-from mcp.types import (CallToolResult, ClientCapabilities, ElicitationCapability, ImageContent, ModelHint, ModelPreferences,
+from mcp.shared.exceptions import McpError
+from mcp.types import (CONNECTION_CLOSED, CallToolResult, ClientCapabilities, ElicitationCapability, ImageContent, ModelHint, ModelPreferences,
                        SamplingCapability, SamplingMessage, TextContent)
 
-from . import agents, auth, chat, decisions, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
+from . import agents, auth, chat, decisions, files, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
 from . import footer as footer_mod
 from . import emoji as emoji_mod
 
@@ -405,7 +406,7 @@ def get_attachment(message_id: str, index: int = 0, quoted: bool = False) -> Cal
     path = ATTACH_DIR / f"{message_id.split('/')[-1]}_{int(quoted)}_{index}_{re.sub(r'[^\w.-]', '_', name)}"
     tmp = path.with_name(f".{uuid.uuid4().hex}.part")  # two sessions can fetch the same attachment: swap it in whole
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    files.replace(tmp, path)
     content = [TextContent(type="text", text=f"{name} ({ctype}, {len(data) / 1024:.0f} KB) saved to {path}")]
     if ctype in IMAGE_TYPES and len(data) <= INLINE_IMAGE_CAP:
         content.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType=ctype))
@@ -1250,7 +1251,8 @@ async def _classify(ctx: Context, items: list, me_name: str) -> list[str]:
                     max_tokens=min(600 + 220 * len(batch), 8000), system_prompt=triage.rules(me_name),
                     include_context="none", temperature=0,
                     model_preferences=ModelPreferences(hints=[ModelHint(name="haiku")], costPriority=0.6,
-                                                       speedPriority=0.6, intelligencePriority=0.5))
+                                                       speedPriority=0.6, intelligencePriority=0.5),
+                    related_request_id=ctx.request_id)  # over HTTP: on this call's own stream, the one every client reads
             text = res.content.text if getattr(res.content, "type", "") == "text" else ""
             verdicts, problems = triage.parse_answer(text, {i.id for i in batch})
         except Exception as e:  # declined by the user, timed out, unparseable: these stay unclassified
@@ -1642,6 +1644,8 @@ async def _prompt(ctx: Context, d: decisions.Decision) -> bool:
     try:
         res = await ctx.session.elicit_form("\n\n".join(x for x in (d.question, d.context) if x), {
             "type": "object", "properties": {"answer": field}, "required": ["answer"]}, ctx.request_id)
+    except McpError as e:  # True when the client itself is gone: a page would open for a session that ended
+        return (e.error.code, e.error.message) == (CONNECTION_CLOSED, "Connection closed")
     except Exception:  # the client cannot after all
         return False
     said = (res.content or {}).get("answer")
