@@ -7,6 +7,7 @@ Protocol facts these tests encode (MCP spec 2025-11-25, the SDK's LATEST_PROTOCO
 - Tool results may carry `structuredContent` matching the tool's `outputSchema`.
 """
 import json
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -275,7 +276,8 @@ def test_file_store_is_private_atomic_and_holds_no_message_text(srv):
     f = root / f"{state.user_key(ME)}.json"
     assert has_mode(root, 0o700) and has_mode(f, 0o600)
     raw = f.read_text()
-    assert "Can you join" not in raw and "ok\"" not in raw and ME not in raw.replace(state.user_key(ME), "")
+    ids = re.sub(r"\.\d+\+00:00", "", raw.replace(state.user_key(ME), ""))  # microseconds can contain "111", my id here
+    assert "Can you join" not in raw and "ok\"" not in raw and ME not in ids
     data = json.loads(raw)
     assert set(data["reported"]) == {"spaces/DM1/messages/a2", "spaces/DM2/messages/b2"}
     assert data["settings"]["quiet_hours"] == "22:00-08:00"
