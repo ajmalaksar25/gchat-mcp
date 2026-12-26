@@ -121,7 +121,7 @@ Every step also runs without questions, for scripts and assistants:
 registration), so you add it in Claude under *Settings > Connectors > Add custom connector* and every person signs
 in with their own Google account. It keeps no database: all tokens are encrypted blobs. A `Dockerfile` is included;
 [docs/remote.md](docs/remote.md) has the Cloud Run steps, the variables, and what differs from stdio
-(`send_file` is not offered there).
+(`send_file` and the decision tools are not offered there).
 
 ### Requirements
 - Python 3.13+ (uv installs it for you), macOS, Linux or Windows 10/11. CI runs the full test suite on all three.
@@ -526,8 +526,8 @@ The cursor lives in the server, so a manual `inbox_triage` and the schedule neve
 4. Delivery: an event wakes that user's pending `inbox_wait` (no polling) and sends
    `notifications/resources/updated` for `gchat://inbox/needs-reply` to sessions that subscribed. Clients without
    either keep using the `only_new` cursor on a schedule.
-5. Per-user caches: `chat._labels` (DM / group-chat names, which leave out "me") is keyed per user; `_people`
-   (names) is viewer-independent.
+5. Per-user caches: `chat._labels` (DM / group-chat names, which leave out "me") and `_people` (names and
+   emails, which not everyone may see) are keyed per user.
 6. Classification: sampling where the client offers it, the client fallback otherwise; an optional server-side
    model (per-tenant key) for push-only alerts, behind the same `parse_answer` validation.
 Sources: developers.google.com/workspace/events/guides (endpoints, lifetimes), .../guides/events-chat (targets,

@@ -205,6 +205,30 @@ def test_each_grant_gets_its_own_session_and_identity(monkeypatch):
     assert chat.me_id() == "alice" and len(made) == 2
 
 
+def test_a_profile_one_user_may_see_is_not_shown_to_another(monkeypatch):
+    import types
+    from tests.transport import reply
+
+    class S:
+        def __init__(self, creds):
+            self.who = creds.refresh_token
+
+        def request(self, method, url, **kw):
+            if self.who == "alice":
+                return reply(200, {"names": [{"displayName": "Dana Lee"}], "emailAddresses": [{"value": "dana@x.com"}]})
+            return reply(404, {"error": {"message": "not found"}})
+    monkeypatch.setattr(chat, "AuthorizedSession", S)
+    monkeypatch.setattr(chat, "_sessions", {})
+    monkeypatch.setattr(chat, "_people", {})
+    who = {"v": "alice"}
+    monkeypatch.setattr(auth, "credentials", lambda: types.SimpleNamespace(client_id="c", refresh_token=who["v"], token=None))
+    assert chat.person("users/9") == chat.person_strict("users/9") == {"name": "Dana Lee", "email": "dana@x.com"}
+    who["v"] = "bob"
+    assert chat.person("users/9") == {"name": "Unknown", "email": ""}
+    with pytest.raises(chat.ApiError):
+        chat.person_strict("users/9")
+
+
 def test_no_credentials_provider_hook_exists():
     assert not hasattr(auth, "set_credentials_provider")
 
@@ -257,7 +281,9 @@ def _profiles(srv, **p):
 
 def test_name_matching_ignores_cached_names_and_fetches_profiles_now(srv):
     _profiles(srv)
-    chat._people.update({"444": {"name": "Rahul Old", "email": "r@x.com"}, "222": {"name": "Rahul K", "email": "z"}})  # stale cache
+    grant = chat._session_for()[1]
+    chat._people.update({(grant, "444"): {"name": "Rahul Old", "email": "r@x.com"},  # stale cache
+                         (grant, "222"): {"name": "Rahul K", "email": "z"}})
     server.send_message("AAA", "hi @[Rahul K]")
     assert "<users/444>" in next(x for x in srv.log if x[0] == "POST")[3]["text"]  # not the stale 222
     first = len([x for x in srv.log if x[1].startswith("v1/people/")])

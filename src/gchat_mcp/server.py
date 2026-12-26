@@ -1892,7 +1892,9 @@ def inbox_settings(quiet_hours: str = "", timezone_name: str = "", mute: list[st
             + f"\nSpaces: {prefs}\n{footer_line}\nReported triggers remembered: {out['reported_triggers']}")
 
 
-REMOTE_ONLY_LOCAL = ("send_file",)  # reads a path on the server's own disk: meaningless and unsafe when hosted
+# These use the disk and the person of the computer the server runs on. Hosted, that is nobody's: a file path means the
+# server's own, and the decision files are kept per computer, not per user, so one user would read another's questions.
+REMOTE_ONLY_LOCAL = ("send_file", "ask_decision", "request_secret", "get_decision", "list_decisions", "cancel_decision")
 
 
 def http_app():

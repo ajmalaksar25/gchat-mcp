@@ -37,6 +37,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from google.oauth2.credentials import Credentials
 from pydantic import AnyHttpUrl
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 
@@ -122,8 +123,8 @@ class Box:
             raw = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"gchat-mcp", info=b"remote-tokens v1").derive(
                 k.encode())
             return Fernet(base64.urlsafe_b64encode(raw))
-        self._f = MultiFernet([derive(k) for k in keys])
-        self._mac = hashlib.sha256(b"gchat-mcp client secret\0" + keys[0].encode()).digest()
+        self._keys = [(derive(k), hashlib.sha256(b"gchat-mcp client secret\0" + k.encode()).digest()) for k in keys]
+        self._f = MultiFernet([f for f, _ in self._keys])
 
     def seal(self, typ: str, data: dict) -> str:
         return self._f.encrypt(json.dumps({"typ": typ, **data}, separators=(",", ":")).encode()).decode()
@@ -138,8 +139,14 @@ class Box:
         return d
 
     def client_secret(self, client_id: str) -> str:
-        """Derived, never stored. Rotating the first key changes it, so confidential clients reconnect then."""
-        return hmac.new(self._mac, client_id.encode(), hashlib.sha256).hexdigest()
+        """Derived, never stored, from the key that sealed the client id: adding a new first key does not change it."""
+        for f, mac in self._keys:
+            try:
+                f.decrypt(client_id.encode())
+            except InvalidToken:
+                continue
+            return hmac.new(mac, client_id.encode(), hashlib.sha256).hexdigest()
+        raise ValueError("not a client id of this server")
 
 
 def _cid(client_id: str) -> str:
@@ -278,9 +285,19 @@ class GoogleProxyProvider:
             q["hd"] = domains[0]  # only a hint for the account chooser; the callback enforces the allowlist
         return f"{GOOGLE_AUTH}?{urlencode(q)}"
 
+    def _google_post(self, url: str, data: dict):
+        """HTTP 503 when Google does not answer: the client may try again, and nothing it holds is spent."""
+        try:
+            r = self.http.post(url, data=data, timeout=15)
+        except requests.RequestException:
+            r = None
+        if r is None or r.status_code == 429 or r.status_code >= 500:
+            raise HTTPException(503, "Google did not answer; try again")
+        return r
+
     def _google_token(self, data: dict) -> dict:
-        r = self.http.post(GOOGLE_TOKEN, data={**data, "client_id": self.cfg.google_client_id,
-                                                "client_secret": self.cfg.google_client_secret}, timeout=15)
+        r = self._google_post(GOOGLE_TOKEN, {**data, "client_id": self.cfg.google_client_id,
+                                             "client_secret": self.cfg.google_client_secret})
         try:
             body = r.json()
         except ValueError:
@@ -309,6 +326,8 @@ class GoogleProxyProvider:
             claims = _id_claims(tok.get("id_token", ""), self.cfg.google_client_id)
         except TokenError as e:
             return back(error="server_error", error_description=e.error_description or "Google sign-in failed")
+        except HTTPException as e:
+            return back(error="temporarily_unavailable", error_description=e.detail)
         email = claims.get("email", "")
         if not claims.get("email_verified") or not self.cfg.user_allowed(email):
             return back(error="access_denied", error_description="This Google account may not use this server")
@@ -351,9 +370,6 @@ class GoogleProxyProvider:
         d = self.box.open("refresh", refresh_token)
         if not d or d["cid"] != _cid(client.client_id):
             return None
-        # Rotation: the first exchange claims this refresh token; any later use (a copy) is refused.
-        if not await self._claim("refresh", refresh_token, d["exp"]):
-            return None
         return Refresh(token=refresh_token, client_id=client.client_id, scopes=d["sc"], expires_at=int(d["exp"]),
                        resource=d["res"], subject=d["g"]["sub"], google=d["g"])
 
@@ -365,6 +381,10 @@ class GoogleProxyProvider:
         # Refreshing at Google here proves the grant is still alive (the user can revoke it in their Google account).
         tok = await anyio.to_thread.run_sync(lambda: self._google_token({"grant_type": "refresh_token",
                                                                         "refresh_token": g["rt"]}))
+        # Rotation: the first exchange claims this refresh token; any later use (a copy) is refused. Only once Google
+        # has answered: a failed refresh must leave the client a token to try again with.
+        if not await self._claim("refresh", refresh_token.token, refresh_token.expires_at):
+            raise TokenError("invalid_grant", "refresh token was already used")
         g.update(at=tok.get("access_token"), ax=time.time() + int(tok.get("expires_in", 0)) - 60)
         if tok.get("refresh_token"):
             g["rt"] = tok["refresh_token"]
@@ -382,7 +402,7 @@ class GoogleProxyProvider:
     async def revoke_token(self, token) -> None:
         rt = getattr(token, "google", {}).get("rt")
         if rt:  # revoking the Google grant ends every token issued from it
-            await anyio.to_thread.run_sync(lambda: self.http.post(GOOGLE_REVOKE, data={"token": rt}, timeout=15))
+            await anyio.to_thread.run_sync(self._google_post, GOOGLE_REVOKE, {"token": rt})
 
 
 # --- Google credentials for the current request

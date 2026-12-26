@@ -31,13 +31,16 @@ Claude ──(1) register (DCR) ──▶ gchat-mcp ──(2) redirect ──▶
   removing someone takes effect within the hour. Client redirect URIs are limited to Claude's callbacks
   (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`), loopback addresses
   (Claude Code, MCP Inspector) and any you add in `GCHAT_MCP_REDIRECT_URIS`.
-- **Revoking:** disconnecting the connector calls `/revoke`, which revokes the Google grant. You can also remove
+- **Revoking:** a client that calls `/revoke` ends the Google grant. The MCP SDK answers `400` there when the form
+  has no `client_secret` field, which a public client normally leaves out, so do not count on it: to be sure, remove
   access at myaccount.google.com > Security > Third-party connections; the next refresh then fails and Claude
   asks to sign in again. Rotating `GCHAT_MCP_SECRET`: put the new value first and keep the old one after a comma;
   everything keeps working. Dropping the old value ends every connection made before the new one was added
   (their client registrations were sealed with it): the token endpoint answers `401`, and each person removes and
   adds the connector again, then signs in. Drop it when you need that, e.g. after a leak.
-- **Differences from stdio:** `send_file` is not offered (it reads a path on the server's own disk).
+- **Differences from stdio:** `send_file`, `ask_decision`, `request_secret`, `get_decision`, `list_decisions` and
+  `cancel_decision` are not offered: they use files, a screen and a browser on the server's own computer, and the
+  decision files are kept per computer, not per user.
   `get_attachment` saves nothing: images and text come back inline as before, other files (PDFs and the like) up
   to about 3.5 MB come back as an embedded resource with their bytes, and larger ones must be opened in Chat. Watch state (`inbox_triage(only_new=true)` cursor,
   quiet hours, muted spaces, footer) is kept on the instance's disk and is lost when the instance is replaced;

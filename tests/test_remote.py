@@ -2,14 +2,17 @@
 import base64
 import hashlib
 import json
+import os
 import secrets
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
 import pytest
+import requests
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
@@ -41,10 +44,15 @@ class FakeGoogle:
 
     def __init__(self):
         self.email, self.calls, self.refresh_ok, self.n = "ajmal@example.com", [], True, 0
+        self.down = None  # an HTTP status, or "network"
 
     def post(self, url, data, timeout):
         self.calls.append((url, data))
         self.n += 1
+        if self.down == "network":
+            raise requests.ConnectionError("no route")
+        if self.down:
+            return FakeResp(self.down, {})
         if url == remote.GOOGLE_REVOKE:
             return FakeResp(200, {})
         if data["grant_type"] == "authorization_code":
@@ -60,7 +68,7 @@ class FakeGoogle:
         return FakeResp(200, {"access_token": f"gat-refreshed-{self.n}", "expires_in": 3599})
 
 
-def _app(g, guard=None):
+def _app(g, guard=None, env=ENV):
     """One server instance (a replica) on its own FastMCP; replicas share only the secret and the guard."""
     mcp = FastMCP("t")
 
@@ -69,7 +77,7 @@ def _app(g, guard=None):
         """Returns the Google access token this request would use (checks the context reaches threads)."""
         return await anyio.to_thread.run_sync(lambda: auth.credentials().token)
 
-    remote.configure(mcp, remote.Config.from_env(ENV), http=g, guard=guard)
+    remote.configure(mcp, remote.Config.from_env(env), http=g, guard=guard)
     app = mcp.streamable_http_app
     return TestClient(app if isinstance(app, Starlette) else app(), base_url=BASE, follow_redirects=False)
 
@@ -274,16 +282,58 @@ def test_config_errors_name_what_is_missing():
     assert not cfg.user_allowed("guest@example.org") and not cfg.user_allowed("")
 
 
-def test_http_app_drops_send_file_and_keeps_the_rest():
+@pytest.mark.parametrize("down", ["network", 503, 429])
+def test_a_refresh_that_google_did_not_answer_can_be_tried_again(server, down):
+    c, g = server
+    cid, q, v = _sign_in(c, g)
+    form = {"grant_type": "refresh_token", "client_id": cid,
+            "refresh_token": _token(c, cid, q["code"][0], v).json()["refresh_token"]}
+    g.down = down
+    assert c.post("/token", data=form).status_code == 503  # not invalid_grant, which makes a client sign out
+    g.down = None
+    assert c.post("/token", data=form).status_code == 200
+    assert c.post("/token", data=form).status_code == 400  # and then it is spent
+
+
+def test_a_sign_in_that_google_did_not_answer_goes_back_to_the_client(server):
+    c, g = server
+    g.down = "network"
+    _, q, _ = _sign_in(c, g)
+    assert q["error"] == ["temporarily_unavailable"] and "code" not in q
+
+
+def test_a_confidential_client_keeps_working_when_a_new_key_is_added():
+    """docs/remote.md, "Revoking": put the new value first, keep the old one, and nobody has to reconnect."""
+    g = FakeGoogle()
+    with _app(g) as c:
+        reg = _register(c, method="client_secret_post").json()
+    form = {"grant_type": "refresh_token", "refresh_token": "x", "client_id": reg["client_id"],
+            "client_secret": reg["client_secret"]}
+    with _app(g, env={**ENV, "GCHAT_MCP_SECRET": "n" * 40 + "," + ENV["GCHAT_MCP_SECRET"]}) as c:
+        assert c.post("/token", data=form).json()["error"] == "invalid_grant"  # known client, only the token is bad
+        assert c.post("/token", data={**form, "client_secret": "0" * 64}).status_code == 401
+    auth.set_remote_source(None, "run `gchat-mcp login`")
+
+
+def test_the_local_server_starts_without_the_remote_mode_and_its_packages():
+    code = ("import sys; sys.modules['uvicorn'] = sys.modules['gchat_mcp.remote'] = None; "
+            "from gchat_mcp import cli; cli.main()")
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, str(root / "tests" / "smoke.py"), sys.executable, "-c", code],
+                         env={**os.environ, "PYTHONPATH": str(root / "src")}, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0 and "ok:" in out.stdout, out.stderr
+
+
+def test_http_app_drops_the_tools_of_the_servers_own_computer_and_keeps_the_rest(tmp_path):
     """Runs in a child process: http_app() changes the server module for good."""
     code = ("import asyncio; from gchat_mcp import server; server.http_app(); "
             "names = {t.name for t in asyncio.run(server.mcp.list_tools())}; "
-            "assert 'send_file' not in names and 'send_message' in names and 'read_conversation' in names, names; "
+            "local = {'send_file', 'ask_decision', 'request_secret', 'get_decision', 'list_decisions', 'cancel_decision'}; "
+            "assert not local & names and {'send_message', 'read_conversation', 'agent_send', 'messages_wait'} <= names, names; "
             "assert server.REMOTE; print('ok')")
-    out = subprocess.run([sys.executable, "-c", code], env={**ENV, "PATH": "/usr/bin:/bin", "HOME": "/tmp"},
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, **ENV, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
                          capture_output=True, text=True, timeout=60)
     assert out.stdout.strip() == "ok", out.stderr
-
 
 
 def test_a_code_used_on_one_replica_is_refused_on_another(replicas):
