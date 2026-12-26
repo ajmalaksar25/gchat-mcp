@@ -7,12 +7,14 @@ import sys
 import threading
 import time
 import zoneinfo
+from datetime import datetime
 from pathlib import Path
 
 import anyio
 import pytest
 
 from gchat_mcp import auth, decisions, files, fmt, safefile, setup, state, watch
+from tests.modes import has_mode
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
@@ -128,6 +130,27 @@ def test_the_hook_asks_when_an_app_runs_claude_code(tmp_path):
     assert decision("PostToolUse", tool_use_id="1") is None
     assert decision("PreToolUse", tool_use_id="2") == "allow"
     assert decision("PreToolUse", tool_use_id="3", tool_name="mcp__gchat__delete_message") == "ask"
+
+
+def test_a_refreshed_sign_in_is_never_read_half_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DIR", tmp_path)
+    monkeypatch.setattr(auth, "TOKEN", tmp_path / "token.json")
+    creds = auth.Credentials("t", refresh_token="r", client_id="c", client_secret="s", token_uri="https://t.example",
+                             scopes=["s" * 100] * 2000, expiry=datetime(2100, 1, 1))
+    auth._save(creds)
+    done = threading.Event()
+
+    def refresh():
+        while not done.is_set():
+            auth._save(creds)
+    t = threading.Thread(target=refresh)
+    t.start()
+    try:
+        assert all(auth.credentials().token == "t" for _ in range(200))
+    finally:
+        done.set()
+        t.join()
+    assert has_mode(auth.TOKEN, 0o600) and os.listdir(tmp_path) == ["token.json"]
 
 
 def test_hooks_running_at_once_all_ask(tmp_path):
