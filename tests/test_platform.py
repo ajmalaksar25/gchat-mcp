@@ -198,7 +198,7 @@ def test_ctrl_c_ends_the_watcher_cleanly(monkeypatch):
 
 def test_windows_commands_are_quoted_for_its_shells(monkeypatch):
     monkeypatch.setattr(files, "WINDOWS", True)
-    text = setup.configs([r"C:\Users\Sam Lee\gchat-mcp.exe"], lambda c: None, ["claude-code"])
+    text = setup.configs([r"C:\Users\Sam Lee\gchat-mcp.exe"], ["claude-code"])
     assert r'claude mcp add -s user gchat -- "C:\Users\Sam Lee\gchat-mcp.exe"' in text
     assert setup.clean_path(r'"C:\a\ b\c.json"') == Path(r"C:\a\ b\c.json")
 
