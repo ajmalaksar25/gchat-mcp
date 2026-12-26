@@ -81,6 +81,13 @@ the new tools send without it asking.
   command and JSON. The assistant prompt asks where you will use it, with these presets.
 - README: team setup (one shared key file from an Internal project, each person signs in as themselves), and the
   assistant prompt asks about a shared key file first and uses gcloud when it is there.
+- Remote mode: `gchat-mcp serve-remote` (extra `remote`) serves the tools over Streamable HTTP with OAuth 2.1 (dynamic
+  client registration, PKCE, refresh, revocation) and Google sign-in per user, so the server can be added to
+  Claude as a custom connector. Stateless: every token is an encrypted blob, no database. Allowlist of users or
+  domains, limited redirect URIs, `/healthz`, a `Dockerfile` and Cloud Run steps in `docs/remote.md`.
+  Codes are single use and refresh tokens rotate; with `GCHAT_MCP_FIRESTORE_PROJECT` those checks hold across
+  instances (one Firestore document per claim, failing closed). In remote mode `get_attachment` returns PDFs and
+  other files up to about 3.5 MB as embedded resources. `send_file` and the decision tools are not offered there.
 
 ### Changed
 - `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
@@ -88,6 +95,9 @@ the new tools send without it asking.
 - The Claude Code hook asks once per session per write tool instead of before every write, so "don't ask again
   for this session" works. In bypassPermissions mode it asks the first time and remembers once the call ran
   (needs the hook on PostToolUse too). `GCHAT_MCP_HOOK_ASK=always|off`; `delete_message` always asks.
+- Tools run in a worker thread, so a slow Google call no longer blocks the event loop.
+- DM and group-chat labels are cached per signed-in user.
+- Needs `mcp>=1.30`.
 
 ### Fixed
 - "footer added" now says yes when the approval hook added the footer (the hook marks it with `client_footer`),

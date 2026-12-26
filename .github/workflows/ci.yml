@@ -25,7 +25,7 @@ jobs:
           enable-cache: true
       - if: github.event_name == 'schedule'
         run: uv lock --upgrade
-      - run: uv sync --locked
+      - run: uv sync --locked --extra remote
       - run: uv run ruff check .
       - run: uv run python -m pytest -q
 
