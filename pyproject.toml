@@ -13,12 +13,16 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.13",
     "Topic :: Communications :: Chat",
 ]
 requires-python = ">=3.13"
-dependencies = ["mcp>=1.12,<2", "google-auth>=2.30", "google-auth-oauthlib>=1.2", "requests>=2.32"]
+dependencies = ["mcp>=1.12,<2", "google-auth>=2.30", "google-auth-oauthlib>=1.2", "requests>=2.32",
+                "cryptography>=42",
+                "tzdata",  # time zones where the system has none: Windows, small Linux containers
+                "tzlocal>=5; sys_platform == 'win32'"]  # the Windows zone as an IANA name
 
 [project.optional-dependencies]
 analytics = ["posthog>=8.2,<9"]  # opt-in PostHog MCP analytics; see README "Usage analytics (opt-in)"
@@ -29,14 +33,15 @@ Issues = "https://github.com/ajmalaksar25/gchat-mcp/issues"
 Changelog = "https://github.com/ajmalaksar25/gchat-mcp/blob/main/CHANGELOG.md"
 
 [project.scripts]
-gchat-mcp = "gchat_mcp.server:main"
-google-chat-mcp = "gchat_mcp.server:main"  # so `uvx google-chat-mcp` works
+gchat-mcp = "gchat_mcp.cli:main"
+google-chat-mcp = "gchat_mcp.cli:main"  # so `uvx google-chat-mcp` works
 
 [dependency-groups]
 dev = [
     "pytest>=8",
     "ruff>=0.15",
     "posthog>=8.2,<9",  # so CI runs the analytics tests (the extra is opt-in for users)
+    "pywinpty>=2.0.14; sys_platform == 'win32'",  # a real console for the inbox test
 ]
 
 [build-system]

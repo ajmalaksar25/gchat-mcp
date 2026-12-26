@@ -29,6 +29,9 @@ FOOTER_ON = bool(FOOTER) and FOOTER.lower() != "off"
 TEXT_ARG = {"send_message": "messageText", "send_file": "text", "edit_message": "new_text"}
 ASK = os.environ.get("GCHAT_MCP_HOOK_ASK", "session").strip().lower()
 ALWAYS_ASK = {"delete_message"}
+# These can also run without contacting anyone, and then this hook does not ask. So that such a run never counts as the
+# approval of a refused one, they are approved for the session only when Claude Code names the call (tool_use_id).
+ALSO_LOCAL = {"ask_decision", "request_secret", "cancel_decision"}
 APPROVALS = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "gchat-mcp" / "hook-approvals"
 KEEP_SECONDS = 3 * 86400
 
@@ -39,7 +42,7 @@ def _approval_file(session: str) -> Path:
 
 def _load(session: str) -> dict:
     try:
-        d = json.loads(_approval_file(session).read_text())
+        d = json.loads(_approval_file(session).read_text(encoding="utf-8"))
         return {"approved": set(d.get("approved", [])), "pending": set(d.get("pending", []))}
     except (OSError, ValueError, TypeError, AttributeError):
         return {"approved": set(), "pending": set()}
@@ -55,29 +58,37 @@ def _save(session: str, d: dict) -> None:
         except OSError:
             pass
     path = _approval_file(session)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({k: sorted(v) for k, v in d.items()}))
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")  # two calls at once each have their own
+    tmp.write_text(json.dumps({k: sorted(v) for k, v in d.items()}), encoding="utf-8")
     os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    for left in range(100, -1, -1):
+        try:
+            tmp.replace(path)
+            break
+        except PermissionError:  # Windows: another call has it open for a moment
+            if not left:
+                raise
+            time.sleep(0.01)
 
 
 def approved(session: str, tool_name: str) -> bool:
     return tool_name in _load(session)["approved"]
 
 
-def mark_asked(session: str, tool_name: str) -> None:
-    """This hook is about to ask for `tool_name` in this session; PostToolUse turns that into an approval."""
+def mark_asked(session: str, tool_name: str, call: str = "") -> None:
+    """This hook is about to ask for this call; PostToolUse of the same call turns that into an approval."""
     d = _load(session)
-    d["pending"].add(tool_name)
+    d["pending"].add(f"{tool_name} {call}".strip())
     _save(session, d)
 
 
-def remember(session: str, tool_name: str) -> None:
+def remember(session: str, tool_name: str, call: str = "") -> None:
     """The call ran. It counts as a session approval only when this hook asked for it (bypassPermissions);
     a call that ran without the hook asking (another mode, an allow rule) approves nothing."""
     d = _load(session)
-    if tool_name in d["pending"]:
-        d["pending"].discard(tool_name)
+    asked = f"{tool_name} {call}".strip()
+    if asked in d["pending"]:
+        d["pending"].discard(asked)
         d["approved"].add(tool_name)
         _save(session, d)
 
@@ -127,6 +138,20 @@ def _bytes_note(a: dict) -> str:
     return f", {size} bytes, sha256 {sha[:16]}..." if sha else f", {size} bytes, no sha256"
 
 
+def _cut(text, n: int = 200) -> str:
+    text = str(text or "")
+    return text if len(text) <= n else f"{text[:n]}… ({len(text) - n} more characters)"
+
+
+def _asks_colleague(decision_id: str) -> bool:
+    """Whether withdrawing this decision posts in Google Chat."""
+    root = os.environ.get("GCHAT_MCP_DECISIONS_DIR") or Path.home() / ".config" / "gchat-mcp" / "decisions"
+    try:
+        return bool(json.loads((Path(root).expanduser() / f"{Path(decision_id).name}.json").read_text(encoding="utf-8"))["space"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
 def reason(tool: str, a: dict) -> str:
     if tool == "add_reaction":
         return f'Google Chat reaction: {a.get("emoji") or "👍"} on {a.get("message_id")}'
@@ -149,19 +174,35 @@ def reason(tool: str, a: dict) -> str:
         return f'Google Chat edit: {a.get("message_id")}' + (" (footer added)" if FOOTER_ON else "")
     if tool == "delete_message":
         return f'Google Chat DELETE: {a.get("message_id")}'
+    if tool == "agent_send":
+        return f'Google Chat message to the agent of {a.get("to")}: {_cut(a.get("text"))}'
+    if tool == "ask_decision":
+        return (f'Google Chat question to {a.get("to")}: {_cut(a.get("question"))}'
+                + (f' Options: {_cut(", ".join(map(str, a["options"])))}.' if a.get("options") else "")
+                + (f' Context: {_cut(a["context"], 500)}' if a.get("context") else ""))
+    if tool == "request_secret":
+        return (f'Google Chat request for the secret {a.get("name")} to {a.get("to")}, saved to {a.get("save_to")}. '
+                f'Reason: {_cut(a.get("reason"), 500)}')
+    if tool == "cancel_decision":
+        return f'Google Chat: withdraw the question {a.get("decision_id")}'
     if tool == "set_notifications":
         return f'Google Chat notifications for {a.get("conversation_id")}: notify={a.get("notify") or "unchanged"}, mute={a.get("mute") or "unchanged"}'
     return "Google Chat send" + (": footer added" if FOOTER_ON else "")
 
 
-event = json.load(sys.stdin)
+event = json.loads(sys.stdin.buffer.read())  # bytes: always UTF-8, which text input on Windows is not
 tool = str(event.get("tool_name", "")).rsplit("__", 1)[-1]
 session, tool_name = str(event.get("session_id", "")), str(event.get("tool_name", ""))
+call = str(event.get("tool_use_id") or "")  # so a refused call never counts as approved when a later one runs
 if event.get("hook_event_name") == "PostToolUse":
     if ASK == "session" and tool not in ALWAYS_ASK and session:
-        remember(session, tool_name)
+        remember(session, tool_name, call)
     sys.exit(0)
 tool_input = dict(event.get("tool_input") or {})
+if tool in ("ask_decision", "request_secret") and not str(tool_input.get("to") or "").strip():
+    sys.exit(0)  # asks this user, sends nothing
+if tool == "cancel_decision" and not _asks_colleague(str(tool_input.get("decision_id"))):
+    sys.exit(0)
 out = {"hookEventName": "PreToolUse"}
 changed = False
 if tool == "send_file" and isinstance(tool_input.get("path"), str):
@@ -182,8 +223,8 @@ if changed:
     out["updatedInput"] = tool_input
 decision = decide(event, tool, changed)
 if (decision == "ask" and ASK == "session" and tool not in ALWAYS_ASK and session
-        and event.get("permission_mode") == "bypassPermissions"):
-    mark_asked(session, tool_name)
+        and (call or tool not in ALSO_LOCAL) and event.get("permission_mode") == "bypassPermissions"):
+    mark_asked(session, tool_name, call)
 if decision:
     shown = {**tool_input, "path": str(event["tool_input"].get("path"))} if tool == "send_file" else tool_input
     why = reason(tool, shown)
