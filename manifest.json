@@ -1,0 +1,23 @@
+{
+  "manifest_version": "0.4",
+  "name": "google-chat-mcp",
+  "display_name": "Google Chat",
+  "version": "0.3.0",
+  "description": "Read, search, triage and send Google Chat messages as yourself.",
+  "long_description": "Sign in once in a terminal before use: `uvx --from git+https://github.com/ajmalaksar25/gchat-mcp google-chat-mcp setup` (see the README).",
+  "author": { "name": "Ajmal Aksar" },
+  "homepage": "https://github.com/ajmalaksar25/gchat-mcp",
+  "license": "MIT",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/mcpb_entry.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "--no-dev", "src/mcpb_entry.py"]
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "linux", "win32"],
+    "runtimes": { "python": ">=3.13" }
+  }
+}

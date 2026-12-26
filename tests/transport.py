@@ -56,6 +56,8 @@ class ChatServer:
         self.wrote = False
         self.dms = {}  # "users/EMAIL" -> space name, for spaces:findDirectMessage
         self.notify = {}  # space -> {"notificationSetting", "muteSetting"} for users/me
+        self.found = []  # what messages:search finds (Google does the matching, newest first)
+        self.search_status = 200  # other: how messages:search refuses
 
     def add_reaction(self, msg, emoji, user=f"users/{ME}"):
         self._rid += 1
@@ -102,6 +104,12 @@ class ChatServer:
             return reply(200, {"id": ME, "email": "sam@x.com"})
         if path.startswith("upload/v1/") and path.endswith("attachments:upload"):
             return reply(200, {"attachmentDataRef": {"attachmentUploadToken": "tok-1", "resourceName": "r"}})
+        if path == "v1/spaces/-/messages:search" and method == "POST":
+            if self.search_status != 200:
+                return reply(self.search_status, {"error": {"code": self.search_status, "message": "search refused"}})
+            start, size = int(js.get("pageToken", 0)), min(js.get("pageSize", 25), self.page_size)
+            return reply(200, {"results": [{"message": x} for x in self.found[start:start + size]],
+                               **({"nextPageToken": str(start + size)} if start + size < len(self.found) else {})})
         m = re.match(r"v1/(spaces/[^/]+)/messages$", path)
         if m and method == "POST":
             thread = (js.get("thread") or {}).get("name")
@@ -125,7 +133,9 @@ class ChatServer:
             flt = params.get("filter") or ""
             want = flt.split("thread.name = ")[-1] if "thread.name = " in flt else ""
             after = re.search(r'(?:createTime|create_time) > "([^"]+)"', flt)
+            before = re.search(r'create_time < "([^"]+)"', flt)
             msgs = [x for x in self.messages.values() if x["name"].startswith(m[1] + "/")
+                    and (not before or parse_ts(x["createTime"]) < parse_ts(before[1]))
                     and (not want or x["thread"]["name"] == want)
                     and (not after or parse_ts(x.get("createTime", "1970-01-01T00:00:00Z")) > parse_ts(after[1]))]
             msgs.sort(key=lambda x: parse_ts(x.get("createTime", "1970-01-01T00:00:00Z")), reverse=params.get("orderBy") == "createTime desc")

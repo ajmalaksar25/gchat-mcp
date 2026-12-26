@@ -1,0 +1,11 @@
+# The bundle is pyproject.toml, uv.lock, src/, README.md, LICENSE and manifest.json
+.*
+tests/
+docs/
+hooks/
+dist/
+__pycache__/
+Dockerfile
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md

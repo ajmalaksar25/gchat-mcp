@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from mcp.shared.exceptions import McpError
 from mcp.types import (CONNECTION_CLOSED, BlobResourceContents, CallToolResult, ClientCapabilities, ElicitationCapability,
                        EmbeddedResource, ImageContent, ModelHint, ModelPreferences, SamplingCapability, SamplingMessage,
-                       TextContent)
+                       TextContent, ToolAnnotations)
 
 from . import agents, auth, chat, decisions, files, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
 from . import footer as footer_mod
@@ -45,24 +45,35 @@ mcp = FastMCP("gchat", instructions=(
 SHARED = False  # set by `gchat-mcp serve`: one process serves many sessions, so sync tools must not stall the loop
 
 
-def tool(fn):
+def hints(title: str, read: bool = False, destroys: bool = False, repeatable: bool = False,
+          local: bool = False) -> ToolAnnotations:
+    """What a client may assume about a tool. read: changes nothing, in Chat or on this computer. destroys: may
+    overwrite or remove something, not only add. repeatable: the same call again changes nothing more.
+    local: works on this server's own files only."""
+    return ToolAnnotations(title=title, readOnlyHint=read, destructiveHint=destroys,
+                           idempotentHint=read or repeatable, openWorldHint=not local)
+
+
+def tool(annotations: ToolAnnotations):
     """Register an MCP tool whose whole run is one `chat.call()`: credentials load once, same grant throughout.
 
     Over stdio (one session per process) the sync body runs inline, as always. In the shared and the hosted server it
     runs in a worker thread (context variables, such as the HTTP request's signed-in user, go with it), so a slow Chat
     call in one session never holds up another session's requests."""
-    @functools.wraps(fn)
-    def run(*a, **k):
-        with chat.call():
-            return fn(*a, **k)
+    def register(fn):
+        @functools.wraps(fn)
+        def run(*a, **k):
+            with chat.call():
+                return fn(*a, **k)
 
-    @functools.wraps(fn)
-    async def dispatch(*a, **k):
-        if not (SHARED or REMOTE):
-            return run(*a, **k)
-        return await anyio.to_thread.run_sync(contextvars.copy_context().run, functools.partial(run, *a, **k))
-    mcp.tool()(dispatch)
-    return run
+        @functools.wraps(fn)
+        async def dispatch(*a, **k):
+            if not (SHARED or REMOTE):
+                return run(*a, **k)
+            return await anyio.to_thread.run_sync(contextvars.copy_context().run, functools.partial(run, *a, **k))
+        mcp.tool(annotations=annotations, structured_output=False)(dispatch)  # text, not a schema of one string
+        return run
+    return register
 
 
 REMOTE = False  # set by http_app(): tools then never read or write this server's own disk for the user
@@ -163,7 +174,7 @@ def name_matches(sp: list[dict], query: str, notes: list[str]) -> list[dict]:
     return [s for s in sp if (s.get("displayName") or s in unnamed) and q in chat.label(s).lower()]
 
 
-@tool
+@tool(hints("Find conversations", read=True))
 def find_conversations(query: str = "", participant_email: str = "", limit: int = 20) -> str:
     """List Google Chat conversations (spaces, group chats, DMs), most recently active first.
 
@@ -196,7 +207,7 @@ def find_conversations(query: str = "", participant_email: str = "", limit: int 
     return _finish(lines, notes)
 
 
-@tool
+@tool(hints("Read a conversation", read=True))
 def read_conversation(conversation_id: str, thread_id: str = "", since: str = "", limit: int = 50) -> str:
     """Read messages of one conversation in chronological order, grouped by thread.
 
@@ -221,22 +232,55 @@ def read_conversation(conversation_id: str, thread_id: str = "", since: str = ""
     return _finish([head, _thread_blocks(msgs[::-1], me)], notes)
 
 
-@tool
-def search_messages(keywords: list[str], since: str = "", conversation_id: str = "",
-                    sender_email: str = "", limit: int = 30) -> str:
-    """Find messages containing ALL keywords (case-insensitive) in text, forwarded text or attachment names.
+SCAN_DAYS, SEARCH_PAGES = 7, 10
+SEARCH_LEAVES_OUT = (f"Beyond the last {SCAN_DAYS} days this is Google's message search: it matches whole words, and leaves "
+                     "out private messages, Chat app messages, blocked users and muted conversations. Use "
+                     "read_conversation for those.")
 
-    The Chat API has no full-text search, so this scans recent messages client-side: spaces active since `since`
-    (ISO-8601, default 7 days ago; naive = local time), at most 60 spaces x 500 messages each; the output says
-    when a bound was hit. conversation_id restricts to one space; sender_email to one sender.
-    Hits show conversation and thread id; each message line carries its short message id after the time. Newest first.
-    """
-    if not keywords:
-        raise ValueError("keywords must not be empty")
-    me = chat.me_id()
-    since_dt = _since(since, 7)
+
+def _search(keywords: list[str], since_dt: datetime | None, before: str, conversation_id: str, sender_email: str,
+            limit: int) -> tuple[list[tuple[dict, dict]], bool, list[str]]:
+    """((space, message) hits, whether more exist, notes) from Google's search over my whole history.
+
+    Seen live (Dec 2026), against its reference: the time field is create_time, not createTime; with a lower time
+    bound it stops at 100 results, most without the keyword; beside a keyword it lets other senders through. So
+    `since` and the sender are checked here."""
+    # the filter has no escape for a quote inside a phrase: drop it
+    flt = [" ".join(f'"{" ".join(k.replace(chr(34), " ").split())}"' for k in keywords)]
+    if before:
+        flt.append(f'create_time < "{fmt.rfc3339(_since(before, 0))}"')
+    if conversation_id:
+        flt.append(f'space.name = "{_sid(conversation_id)}"')
+    if sender_email:
+        flt.append(f'sender.name = "users/{sender_email}"')
+    msgs, token, notes = [], "", [SEARCH_LEAVES_OUT]
+    for _ in range(SEARCH_PAGES):
+        page, token = chat.search(" AND ".join(flt), token)
+        recent = [m for m in page if not since_dt or fmt.parse_ts(m["createTime"]) >= since_dt]
+        msgs += [m for m in recent if not sender_email or _sent_by(m, sender_email)]
+        if len(recent) < len(page):
+            token = ""  # newest first: the rest is older than `since`
+        if not token or len(msgs) >= limit:
+            break
+    else:
+        notes.append(f"Stopped after {SEARCH_PAGES} pages of Google's results, at {fmt.fmt_time(page[-1]['createTime'])}: "
+                     "set before to that time to go on." if page else "Stopped early: more results may exist.")
+    more, msgs = bool(token) or len(msgs) > limit, msgs[:limit]
+    names = list(dict.fromkeys(m["name"].split("/messages/")[0] for m in msgs))
+    spaces = {n: s or {"name": n} for n, s, _ in _fan(lambda n: chat.get(n, "spaces.get"), names)}
+    return [(spaces[m["name"].split("/messages/")[0]], m) for m in msgs], more, notes
+
+
+def _sent_by(m: dict, email: str) -> bool:
+    return chat.person(m.get("sender", {}))["email"].lower() == email.lower()
+
+
+def _scan_search(keywords: list[str], since_dt: datetime, before: str, conversation_id: str,
+                 sender_email: str) -> tuple[list[tuple[dict, dict]], list[str]]:
+    """((space, message) hits, notes) from reading the messages since `since_dt` and matching here."""
     sp, notes = _active(since_dt, conversation_id)
-    res = list(_fan(lambda s: chat.messages(s["name"], fmt.rfc3339(since_dt), "", MAX_PER_SPACE), sp))
+    end = fmt.rfc3339(_since(before, 0)) if before else ""
+    res = list(_fan(lambda s: chat.messages(s["name"], fmt.rfc3339(since_dt), "", MAX_PER_SPACE, end), sp))
     hits = []
     for s, r, e in res:
         if e:
@@ -245,20 +289,60 @@ def search_messages(keywords: list[str], since: str = "", conversation_id: str =
         if more:
             notes.append(f"{chat.label(s)}: only the newest {MAX_PER_SPACE} messages since {fmt.rfc3339(since_dt)} were scanned.")
         hits += [(s, m) for m in msgs if fmt.matches(m, keywords)
-                 and (not sender_email or chat.person(m.get("sender", {}))["email"].lower() == sender_email.lower())]
+                 and (not sender_email or _sent_by(m, sender_email))]
     notes += _errors(res, "could not read")
-    hits.sort(key=lambda h: h[1]["createTime"], reverse=True)
+    return hits, notes
+
+
+@tool(hints("Search messages", read=True))
+def search_messages(keywords: list[str], since: str = "", conversation_id: str = "",
+                    sender_email: str = "", limit: int = 30, before: str = "") -> str:
+    """Find messages containing the keywords, newest first, in my whole history.
+
+    keywords: words or phrases; a message must match all of them. since / before: only messages from `since` on and
+    earlier than `before` (ISO-8601; naive = local time); blank = no bound. conversation_id restricts to one
+    conversation; sender_email to one sender.
+    The last 7 days are read and matched exactly, parts of words included (at most 60 spaces x 500 messages each).
+    Older messages come from Google's search: whole words, also inside attached files; it leaves out private
+    messages, Chat app messages, blocked users and muted conversations.
+    If Google refuses the search, the result starts with "Partial search": only messages since `since` (default the
+    last 7 days) were read. Never report a partial search as "it was never said".
+    Hits show conversation and thread id; each message line carries its short message id after the time.
+    """
+    if not keywords:
+        raise ValueError("keywords must not be empty")
+    me = chat.me_id()
+    head = []
+    since_dt = _since(since, 0) if since else None
+    end = _since(before, 0) if before else datetime.now(timezone.utc)
+    try:
+        found, more, notes = _search(keywords, since_dt, before, conversation_id, sender_email, limit)
+        scan_from = datetime.now(timezone.utc) - timedelta(days=SCAN_DAYS)
+        scan_from = max(scan_from, since_dt) if since_dt else scan_from
+    except chat.ApiError as e:
+        if e.status not in (403, 404):  # anything else is a fault to report, not a search this account lacks
+            raise
+        scan_from = since_dt or end - timedelta(days=SCAN_DAYS)
+        head = [f"Partial search: Google's message search was refused (HTTP {e.status}), so only messages from "
+                f"{fmt.fmt_time(fmt.rfc3339(scan_from))} on were scanned, not the whole history."]
+        found, more, notes = [], False, []
+    if scan_from < end:
+        scanned, scan_notes = _scan_search(keywords, scan_from, before, conversation_id, sender_email)
+        found, notes = found + scanned, scan_notes + notes
+    hits = sorted({m["name"]: (s, m) for s, m in found}.values(), key=lambda h: h[1]["createTime"], reverse=True)
     if not hits:
-        return _finish(["No matching messages."], notes)
-    out = [f"{len(hits)} match(es), showing {min(limit, len(hits))}"]
-    _with_reactors([m for _, m in hits[:limit]])
-    for s, m in hits[:limit]:
+        return _finish(head + ["No matching messages."], notes)
+    shown = hits[:limit]
+    out = head + [f"{len(shown)} match(es) shown, newest first; more exist: raise limit or set before." if more else
+                  f"{len(hits)} match(es), showing {len(shown)}"]
+    _with_reactors([m for _, m in shown])
+    for s, m in shown:
         out.append(f"{chat.label(s)} | `{s['name']}` | thread `{m.get('thread', {}).get('name', '').split('/')[-1]}`\n"
                    + fmt.render_message(m, chat.who, me))
     return _finish(out, notes)
 
 
-@tool
+@tool(hints("Unread messages", read=True))
 def unread(since: str = "") -> str:
     """List unread messages (not sent by me) in conversations active since `since`, as Chat shows them.
 
@@ -313,7 +397,7 @@ def unread(since: str = "") -> str:
     return _finish(out or ["Nothing unread."], notes)
 
 
-@tool
+@tool(hints("Needs my reply", read=True))
 def needs_reply(since: str = "", min_age_minutes: int = 0) -> str:
     """Find conversations waiting for MY reply, newest first, with the trigger message and 3 prior messages;
     older triggers in the same conversation are listed under it.
@@ -383,7 +467,7 @@ def _reply_candidates(since_dt: datetime, min_age_minutes: int, me: str,
     return found, notes
 
 
-@tool
+@tool(hints("Get an attachment", repeatable=True))
 def get_attachment(message_id: str, index: int = 0, quoted: bool = False) -> CallToolResult:
     """Fetch one attachment named in another tool's output by its get_attachment("...", n) reference.
 
@@ -651,7 +735,7 @@ def _render_sent(m: dict, space: str, want: list[str], footer_added, footers: li
     return out
 
 
-@tool
+@tool(hints("Send a message"))
 def send_message(conversation_id: str, messageText: str, thread_id: str = "", footer: bool = True,
                  quote_message_id: str = "", client_footer: str = "") -> str:
     """Post a message AS ME (user auth) to one conversation the caller names explicitly.
@@ -697,7 +781,7 @@ def send_message(conversation_id: str, messageText: str, thread_id: str = "", fo
                                           _known_footers(client_footer)))
 
 
-@tool
+@tool(hints("Send a file"))
 def send_file(conversation_id: str, path: str, text: str = "", thread_id: str = "",
               expect_stat: str = "", expect_sha256: str = "", footer: bool = True, client_footer: str = "") -> str:
     """Upload one local file and post it AS ME (user auth) to one conversation the caller names explicitly.
@@ -747,7 +831,7 @@ def _own_message(ref: str) -> dict:
     return m
 
 
-@tool
+@tool(hints("Edit my message", destroys=True, repeatable=True))
 def edit_message(message_id: str, new_text: str, conversation_id: str = "", footer: bool = True,
                  client_footer: str = "") -> str:
     """Replace the text of one message I sent. Refuses any message whose sender is not me.
@@ -800,7 +884,7 @@ def _text_matches(m: dict, sent: str) -> bool:
     return norm(sent) in (norm(m.get("formattedText", "")), norm(m.get("text", "")))
 
 
-@tool
+@tool(hints("Delete my message", destroys=True, repeatable=True))
 def delete_message(message_id: str, conversation_id: str = "") -> str:
     """Delete one message I sent. Refuses any message whose sender is not me. Cannot be undone.
 
@@ -834,7 +918,7 @@ def _mine(ref: str, emoji_: str = "") -> list[dict]:
     return [r for r in rs if not emoji_ or emoji_mod.same(r.get("emoji", {}).get("unicode", ""), emoji_)]
 
 
-@tool
+@tool(hints("Add or remove my reaction", destroys=True, repeatable=True))
 def react(target: str, emoji: str = "👍", remove: bool = False, conversation_id: str = "") -> str:
     """Add (or with remove=true take back) MY reaction on one message, AS ME (user auth).
 
@@ -878,7 +962,7 @@ def react(target: str, emoji: str = "👍", remove: bool = False, conversation_i
         f"Sent {em} to `{ref}`, but the read-back does not show it as mine: check in Chat."))
 
 
-@tool
+@tool(hints("Add my reaction", repeatable=True))
 def add_reaction(message_id: str, emoji: str = "👍") -> str:
     """Same as react(message_id, emoji): add my reaction (default 👍) to one message AS ME.
 
@@ -894,7 +978,7 @@ NOTIFY_SHOWN = {v: k for k, v in NOTIFY.items()}
 MUTE = {"on": "MUTED", "off": "UNMUTED"}
 
 
-@tool
+@tool(hints("List members", read=True))
 def list_members(conversation_id: str, limit: int = 100) -> str:
     """List the members of one conversation (read-only): name, email, role (manager or member), human or app,
     and when they joined. conversation_id: `spaces/XXXX` or bare id. limit: at most 500."""
@@ -926,7 +1010,7 @@ def _setting_line(space: str, st: dict) -> str:
     return f"`{space}`: notifications {notify}, {'muted' if muted else 'not muted'}."
 
 
-@tool
+@tool(hints("Read notification settings", read=True))
 def notification_settings(conversation_id: str) -> str:
     """Read my Google Chat notification setting for one conversation (read-only): the level (all, main = new
     threads and followed threads, for_you = @mentions and followed threads, off) and whether it is muted. This is
@@ -937,7 +1021,7 @@ def notification_settings(conversation_id: str) -> str:
         return _setting_line(space, chat.get(_setting_path(space), "spaceNotificationSetting.get"))
 
 
-@tool
+@tool(hints("Change notification settings", destroys=True, repeatable=True))
 def set_notifications(conversation_id: str, notify: str = "", mute: str = "") -> str:
     """Change my Google Chat notification setting for one conversation.
 
@@ -969,7 +1053,7 @@ def set_notifications(conversation_id: str, notify: str = "", mute: str = "") ->
     return "Updated. " + _setting_line(space, got)
 
 
-@tool
+@tool(hints("List reactions", read=True))
 def list_reactions(message_id: str, conversation_id: str = "") -> str:
     """List every reaction on one message with who reacted (read-only).
 
@@ -1013,7 +1097,7 @@ def _same_time(a: str, b: str) -> bool:
     return bool(a and b) and fmt.parse_ts(a) == fmt.parse_ts(b)
 
 
-@tool
+@tool(hints("Mark as read", destroys=True))
 def mark_read(conversation_id: str, thread_id: str = "") -> str:
     """Mark one conversation (or just one thread of it) as read for me, as of now.
 
@@ -1047,7 +1131,7 @@ def mark_read(conversation_id: str, thread_id: str = "") -> str:
     return head + (f" Also marked {done} of {len(threads)} thread(s) with newer messages." if threads else "")
 
 
-@tool
+@tool(hints("Mark as unread", destroys=True, repeatable=True))
 def mark_unread(conversation_id: str, since: str = "", message_id: str = "", thread_id: str = "") -> str:
     """Make messages show as unread again: moves my read marker to just before a time or message.
 
@@ -1136,7 +1220,7 @@ def _emails(emails) -> list[str]:
     return out
 
 
-@tool
+@tool(hints("Start a conversation"))
 def start_conversation(emails: list[str] | None = None, name: str = "") -> str:
     """Open a conversation: a DM with one person, a named space, or a group chat. Reports its id and link.
 
@@ -1345,7 +1429,7 @@ async def poll(ctx: Context | None, w: Watch, since: str, min_age_minutes: int, 
     return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Triage my inbox"))
 async def inbox_triage(ctx: Context, since: str = "", min_age_minutes: int = 0, only_new: bool = False) -> triage.Triage:
     """Sort conversations waiting on me into reply_needed, worth_a_look and no_reply_needed, with a one-line
     reason, who and where, the trigger message id, a link to the conversation and, for reply_needed, a draft reply.
@@ -1365,7 +1449,7 @@ async def inbox_triage(ctx: Context, since: str = "", min_age_minutes: int = 0, 
     return (await _triage(ctx, since, min_age_minutes, only_new, watch=only_new))[0]
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Wait for messages that need me"))
 async def inbox_wait(ctx: Context, timeout_seconds: int = 300, poll_seconds: int = 60, since: str = "",
                      min_age_minutes: int = 0) -> triage.Triage:
     """Long-poll: wait up to timeout_seconds (max 900) for NEW conversations waiting on me, then return them as
@@ -1420,7 +1504,7 @@ class Messages(BaseModel):
     notes: list[str] = []
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Wait for new messages"))
 async def messages_wait(ctx: Context, conversations: list[str], timeout_seconds: int = 300, poll_seconds: int = 60,
                         since: str = "", exclude: list[str] | None = None, include_mine: bool = False,
                         only: list[str] | None = None) -> Messages:
@@ -1501,7 +1585,7 @@ def _agent_target(to: str) -> str:
         raise
 
 
-@tool
+@tool(hints("Message a colleague's agent"))
 def agent_send(ctx: Context, to: str, text: str, thread_id: str = "", asks: bool = False) -> str:
     """Send a message to another person's AI agent, AS ME, through Google Chat. Their agent reads it with
     agent_inbox; the people in the conversation can read it too.
@@ -1577,7 +1661,7 @@ def _agent_new(since: datetime, seen: dict[str, str]) -> tuple[list[AgentMessage
     return [a for _, a in new], notes
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Read agents' messages"))
 async def agent_inbox(ctx: Context, wait_seconds: int = 0, thread_id: str = "", since: str = "") -> AgentInbox:
     """Read messages other people's agents sent me with agent_send, oldest first. Each is returned once.
 
@@ -1765,7 +1849,7 @@ async def _decide(ctx: Context, d: decisions.Decision, to: str, wait_seconds: in
     return await _ask_here(ctx, decisions.save(d), wait_seconds)
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Ask for a decision"))
 async def ask_decision(ctx: Context, question: str, options: list[str] | None = None, recommended: str = "",
                        context: str = "", to: str = "", wait_seconds: int = 45,
                        expires_minutes: int = 1440) -> DecisionResult:
@@ -1788,7 +1872,7 @@ async def ask_decision(ctx: Context, question: str, options: list[str] | None = 
     return await _decide(ctx, d, to, wait_seconds)
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Request a secret", destroys=True))
 async def request_secret(ctx: Context, name: str, save_to: str, reason: str, to: str = "", wait_seconds: int = 45,
                          expires_minutes: int = 1440) -> DecisionResult:
     """Get a key, token or password into a .env file without it passing through you or being readable in Chat.
@@ -1805,7 +1889,7 @@ async def request_secret(ctx: Context, name: str, save_to: str, reason: str, to:
     return await _decide(ctx, d, to, wait_seconds)
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("Get a decision", destroys=True, repeatable=True))
 async def get_decision(ctx: Context, decision_id: str, wait_seconds: int = 0) -> DecisionResult:
     """The state of an ask_decision or request_secret; with wait_seconds (max 900) show it again and wait."""
     d = decisions.get(decision_id)
@@ -1822,7 +1906,7 @@ class Decisions(BaseModel):
     decisions: list[DecisionResult]
 
 
-@mcp.tool()
+@mcp.tool(annotations=hints("List decisions", read=True, local=True))
 async def list_decisions(include_settled: bool = False) -> Decisions:
     """Decisions asked from this machine, newest first: the open ones, or with include_settled the last week too.
     Look here before asking again; an earlier session may already have the answer. Reads this machine only: for one
@@ -1831,7 +1915,7 @@ async def list_decisions(include_settled: bool = False) -> Decisions:
     return Decisions(decisions=[_decision_result(d, [], heard=False) for d in found[:50]])
 
 
-@tool
+@tool(hints("Cancel a decision", destroys=True, repeatable=True))
 def cancel_decision(decision_id: str) -> str:
     """Withdraw an open decision that is no longer needed. A colleague is told so in the same Chat thread."""
     d = decisions.get(decision_id)
@@ -1854,7 +1938,7 @@ async def inbox_resource() -> str:
                          instructions=triage.client_instructions(me_name) if items else None).model_dump_json(indent=1)
 
 
-@tool
+@tool(hints("Inbox settings", destroys=True, repeatable=True, local=True))
 def inbox_settings(quiet_hours: str = "", timezone_name: str = "", mute: list[str] | None = None,
                    important: list[str] | None = None, normal: list[str] | None = None,
                    forget_reported: bool = False, footer: str | None = None) -> str:

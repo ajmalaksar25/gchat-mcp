@@ -21,6 +21,11 @@ the new tools send without it asking.
   attachment never see a half-written file.
 
 ### Changed
+- Tools that answer in plain text no longer publish an output schema, so the tool list is smaller. The text they
+  return is unchanged.
+- `search_messages` covers your whole history instead of the last 7 days, and takes `before`. The last 7 days are still
+  read and matched exactly; older messages come from Google's message search, which leaves out private messages, Chat
+  app messages, blocked users and muted conversations. If Google refuses it, the result says it is partial.
 - `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
   without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is
@@ -29,6 +34,8 @@ the new tools send without it asking.
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- `manifest.json` for a Claude Desktop `.mcpb` bundle, built from a checkout (CONTRIBUTING).
+- Every tool has MCP annotations: `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`.
 - Analytics events carry `deployment` (`local` for stdio and `serve`, `hosted` for remote mode).
 - `gchat-mcp serve` (opt-in): one local process serves every client session over streamable HTTP on 127.0.0.1,
   instead of one stdio process per session, on macOS, Linux and Windows. Bearer token in a mode-600 file

@@ -276,15 +276,25 @@ def label(space: dict) -> str:
     return _labels[key]
 
 
-def messages(space: str, since: str = "", thread: str = "", cap: int = 500) -> tuple[list[dict], bool]:
-    """Newest-first messages in a space, optionally after `since` (RFC 3339) and/or within a thread."""
+def messages(space: str, since: str = "", thread: str = "", cap: int = 500,
+             before: str = "") -> tuple[list[dict], bool]:
+    """Newest-first messages in a space, optionally after `since` / before `before` (RFC 3339) and/or within a thread."""
     flt = [f'create_time > "{since}"'] if since else []
+    if before:
+        flt.append(f'create_time < "{before}"')
     if thread:
         flt.append(f"thread.name = {thread}")
     params = {"pageSize": min(cap, 1000), "orderBy": "createTime desc"}
     if flt:
         params["filter"] = " AND ".join(flt)
     return paginate(f"{space}/messages", "messages", "spaces.messages.list", params, cap)
+
+
+def search(flt: str, token: str = "") -> tuple[list[dict], str]:
+    """One page of matches in all my conversations, newest first (spaces.messages.search), and the next page's token."""
+    d = post("spaces/-/messages:search", "spaces.messages.search", {},
+             {"filter": flt, "pageSize": 100, **({"pageToken": token} if token else {})})
+    return [r["message"] for r in d.get("results", [])], d.get("nextPageToken", "")
 
 
 def spaces() -> tuple[list[dict], bool]:
