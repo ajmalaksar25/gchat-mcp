@@ -2,7 +2,6 @@
 # ruff: noqa: F811  # imported pytest fixtures are used by parameter name
 import json
 import os
-import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +15,7 @@ from mcp import types
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from gchat_mcp import agents, chat, decisions, secretfile, server
+from tests.modes import has_mode
 from tests.test_triage import put, srv  # noqa: F401 (srv is a fixture)
 from tests.transport import ME
 
@@ -64,8 +64,8 @@ def test_first_answer_wins_and_files_are_private(home):
         decisions.answer(d, "page", "Postgres")
     got = decisions.get(d.id)
     assert (got.status, got.choice, got.note, got.via, got.by) == ("answered", "MySQL", "cheaper", "terminal", "you")
-    assert {stat.S_IMODE(p.stat().st_mode) for p in decisions.root().iterdir()} == {0o600}
-    assert stat.S_IMODE(decisions.root().stat().st_mode) == 0o700
+    assert all(has_mode(p, 0o600) for p in decisions.root().iterdir())
+    assert has_mode(decisions.root(), 0o700)
 
 
 def test_expired_is_not_an_answer_and_old_ones_are_forgotten():
@@ -98,7 +98,7 @@ def test_ids_cannot_leave_the_folder():
 
 
 # --- Chat format
-def test_ask_is_readable_and_round_trips():
+def test_ask_is_readable_and_round_trips(home):
     d = ask(recommended="Postgres", context="Staging only.\n\nSee docs/db.md")
     d.expires = 1_800_000_000
     text = decisions.ask_text(d)
@@ -110,7 +110,7 @@ def test_ask_is_readable_and_round_trips():
     assert got == {"kind": "choice", "options": ["Postgres", "MySQL"], "recommended": "Postgres",
                    "question": "Which database?", "context": "Staging only.\n\nSee docs/db.md", "expires": 1_800_000_000}
     for kind_, k in ((agents.ASKS, {"options": []}), (agents.SECRET, {"question": "KEY", "options": [], "secret": True,
-                                                                     "save_to": "/tmp/.env", "context": "deploy"})):
+                                                                     "save_to": str(home / ".env"), "context": "deploy"})):
         d = ask(**k)
         d.key, d.expires = "ab" * 32, 1_800_000_000
         got = decisions.parse_ask(kind_ if d.kind == "secret" else agents.DECISION, agents.parse(decisions.ask_text(d))[2])
@@ -157,10 +157,10 @@ def test_env_file_keeps_other_lines_and_mode(home):
     secretfile.write(str(f), "KEY", VALUE + "\n")
     secretfile.write(str(f), "NEW", "plain-1")
     assert f.read_text() == f"A=1\nexport KEY='{VALUE}'\n# end\nNEW=plain-1\n"
-    assert stat.S_IMODE(f.stat().st_mode) == 0o640
+    assert has_mode(f, 0o640)
     fresh = home / ".env.local"
     secretfile.write(str(fresh), "KEY", "it's $5")
-    assert fresh.read_text() == 'KEY="it\'s \\$5"\n' and stat.S_IMODE(fresh.stat().st_mode) == 0o600
+    assert fresh.read_text() == 'KEY="it\'s \\$5"\n' and has_mode(fresh, 0o600)
 
 
 def test_env_file_text_inside_another_value_is_not_touched(home):
@@ -212,7 +212,7 @@ def test_env_file_line_endings_and_warnings(home, monkeypatch):
     f = home / ".env"
     f.write_bytes(b"A=1\r\nKEY=old\r\n")
     f.chmod(0o644)
-    assert "chmod 600" in secretfile.write(str(f), "KEY", "new")
+    assert ("chmod 600" in secretfile.write(str(f), "KEY", "new")) == (os.name != "nt")  # no such modes there
     f.chmod(0o600)
     assert secretfile.write(str(f), "B", "2") == ""
     assert f.read_bytes() == b"A=1\r\nKEY=new\r\nB=2\r\n"
@@ -320,7 +320,7 @@ def test_page_opens_only_when_nothing_else_can_show_it(monkeypatch):
     opened = []
     monkeypatch.setattr(decisions, "open_page", lambda d: opened.append(d.id) or True)
     call("ask_decision", answers("accept", {"answer": "2. Wait"}, delay=1.2), **ASK, wait_seconds=5)
-    with decisions.inbox_open():
+    with decisions.inbox_open(), decisions.inbox_open():  # two terminals
         call("ask_decision", None, **ASK, wait_seconds=1)
     assert opened == []
     r = call("ask_decision", answers("cancel"), **ASK, wait_seconds=1)

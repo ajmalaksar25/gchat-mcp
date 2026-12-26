@@ -1,8 +1,6 @@
 """The terminal inbox (as state, and once on a real pseudo-terminal) and the local page (over real HTTP)."""
 import http.client
 import os
-import pty
-import select
 import subprocess
 import sys
 import threading
@@ -15,6 +13,7 @@ import pytest
 from gchat_mcp import auth, decisions, tui
 from gchat_mcp import page as page_
 from gchat_mcp.page import Page
+from tests.modes import has_mode
 
 SRC = str(Path(__file__).parents[1] / "src")
 
@@ -232,34 +231,59 @@ def test_keys_are_split_from_one_read():
     assert tui.keys_in("\x1b[Bj\r\x1b") == ["down", "j", "enter", "esc"]
 
 
+class Console:
+    """The inbox in a real terminal: a pseudo-terminal, or a pseudo-console on Windows."""
+
+    def __init__(self, env):
+        argv, self.got = [sys.executable, "-m", "gchat_mcp.cli", "inbox"], ""
+        if os.name == "nt":
+            from winpty import PtyProcess
+            self.p = PtyProcess.spawn(argv, env={**os.environ, **env}, dimensions=(24, 80))
+            self.write, more, self.wait = self.p.write, lambda: self.p.read(65536), self.p.wait
+        else:
+            import pty
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.environ.update(env)
+                os.execv(sys.executable, argv)
+            self.write, more = lambda s: os.write(fd, s.encode()), lambda: os.read(fd, 65536).decode(errors="ignore")
+            self.wait = lambda: os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        self.more = more
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            while True:
+                self.got += self.more()
+        except (EOFError, OSError):  # it ended
+            pass
+
+    def until(self, text, seconds=20):
+        stop = time.monotonic() + seconds
+        while text not in self.got:
+            assert time.monotonic() < stop, self.got
+            time.sleep(0.05)
+        self.got = self.got.partition(text)[2]
+
+
 def test_on_a_real_terminal(home):
     d = add()
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.environ.update(PYTHONPATH=SRC, HOME=str(home), TERM="xterm")
-        os.execv(sys.executable, [sys.executable, "-m", "gchat_mcp.cli", "inbox"])
-
-    def until(text, seconds=20):
-        got, stop = b"", time.monotonic() + seconds
-        while text.encode() not in got:
-            assert time.monotonic() < stop, got
-            if select.select([fd], [], [], 0.2)[0]:
-                got += os.read(fd, 65536)
-        return got
+    tty = Console({"PYTHONPATH": SRC, "HOME": str(home), "USERPROFILE": str(home), "TERM": "xterm"})
+    until = tty.until
     until("Which database?")
     assert decisions.inbox_is_open()
-    for k in (b"\r", b"2", b"\r"):  # a person: one key at a time
-        os.write(fd, k)
+    for k in ("\x1b[B", "\r", "2", "\r"):  # a person: one key at a time
+        tty.write(k)
         time.sleep(0.15)
     until("Answered: MySQL")
     assert decisions.get(d.id).via == "terminal"
     add("Another one?")  # appears by itself
     until("Another one?")
-    os.write(fd, b"\x1b[200~q\rq\x1b[201~")  # a paste is not a key press
+    tty.write("\x1b[200~q\rq\x1b[201~")  # a paste is not a key press
     until("Nothing was pasted")
-    os.write(fd, b"q")
+    tty.write("q")
     until("\x1b[?1049l")  # the normal screen is back
-    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    assert tty.wait() == 0
     assert not decisions.inbox_is_open()
 
 
@@ -369,7 +393,7 @@ def test_the_address_is_in_no_command_line(monkeypatch, home, command):
     assert "secret" not in " ".join(ran[0])
     if command == ["xdg-open"]:
         f = Path(ran[0][1])
-        assert "http://127.0.0.1:1/secret" in f.read_text() and f.stat().st_mode & 0o777 == 0o600
+        assert "http://127.0.0.1:1/secret" in f.read_text() and has_mode(f, 0o600)
     else:
         assert "http://127.0.0.1:1/secret" in (home / "stdin").read_text()
 

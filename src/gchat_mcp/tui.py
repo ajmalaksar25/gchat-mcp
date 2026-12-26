@@ -17,7 +17,7 @@ import unicodedata
 from contextlib import suppress
 from pathlib import Path
 
-from . import decisions
+from . import decisions, files
 from .decisions import Decision, one_line
 from .page import ago, where
 
@@ -393,34 +393,61 @@ class Reader:
         return out
 
 
-def main() -> int:
-    try:
+class Terminal:
+    """The terminal in raw mode, with a wait that another thread can end. `windows.Terminal` is the same for Windows."""
+
+    def __init__(self):
         import termios
+        self.fd = sys.stdin.fileno()
+        self.old, self.decode = termios.tcgetattr(self.fd), codecs.getincrementaldecoder("utf-8")("ignore").decode
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.w, False)
+        signal.signal(signal.SIGWINCH, self.wake)
+
+    def raw(self) -> None:
         import tty
-    except ImportError:
-        print("The inbox needs macOS, Linux or WSL.", file=sys.stderr)
-        return 1
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        tty.setraw(self.fd)
+
+    def restore(self) -> None:
+        import termios
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def wake(self, *_) -> None:
+        with suppress(BlockingIOError):
+            os.write(self.w, b"x")
+
+    def read(self, seconds: float, wakes: bool = True) -> str | None:
+        """What was typed; '' when nothing was in time, or on a wake (unless `wakes` is off); None when input ended."""
+        ready = select.select([self.fd, self.r] if wakes else [self.fd], [], [], seconds)[0]
+        if self.r in ready:
+            os.read(self.r, 4096)
+        if self.fd not in ready:
+            return ""
+        data = os.read(self.fd, 4096)
+        return self.decode(data) if data else None
+
+
+def main() -> int:
+    kind = Terminal
+    if files.WINDOWS:
+        from .windows import Terminal as kind
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise OSError
+        term = kind()
+    except OSError:  # Windows calls NUL a terminal too
         print("Run `gchat-mcp inbox` in a terminal.", file=sys.stderr)
         return 1
-    fd, out = sys.stdin.fileno(), sys.stdout
-    r, wr = os.pipe()
-    os.set_blocking(wr, False)
-
-    def wake(*_):
-        with suppress(BlockingIOError):
-            os.write(wr, b"x")
+    out = sys.stdout
     inbox = Inbox(lambda d, **answer: worker.jobs.put((d, answer)))
-    worker = Worker(inbox, wake)
+    worker = Worker(inbox, term.wake)
     read = Reader()
-    old, decode = termios.tcgetattr(fd), codecs.getincrementaldecoder("utf-8")("ignore").decode
-    signal.signal(signal.SIGWINCH, wake)
-    signal.signal(signal.SIGTERM, lambda *_: (inbox.key("quit"), wake()))
+    signal.signal(signal.SIGTERM, lambda *_: (inbox.key("quit"), term.wake()))
     shown, seen, minute = None, None, 0
     decisions.prune()
     with decisions.inbox_open():
         try:
-            tty.setraw(fd)
+            term.raw()
             out.write("\x1b[?1049h\x1b[?25l\x1b[?2004h")  # own screen, no cursor, pastes marked as such
             while inbox.running:
                 while not worker.results.empty():
@@ -437,21 +464,18 @@ def main() -> int:
                     shown = screen
                 if not worker.is_alive():
                     worker.start()  # after the first paint
-                ready = select.select([fd, r], [], [], 1)[0]
-                if r in ready:
-                    os.read(r, 4096)
-                if fd in ready:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
-                    # Enter with more behind it is a paste cut by the read, not a person; an Esc may begin its mark
-                    while data[-1:] in b"\r\n\x1b" and len(data) < 1 << 20 and select.select([fd], [], [], 0.05)[0]:
-                        if not (more := os.read(fd, 4096)):
-                            break
-                        data += more
-                    inbox.feed(read(decode(data)))
+                data = term.read(1)
+                if data is None:
+                    break
+                # Enter with more behind it is a paste cut by the read, not a person; an Esc may begin its mark
+                while data and data[-1] in "\r\n\x1b" and len(data) < 1 << 20 and (more := term.read(0.05, wakes=False)):
+                    data += more
+                if data:
+                    inbox.feed(read(data))
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-            out.write("\x1b[?2004l\x1b[?25h\x1b[?1049l")
-            out.flush()
+            try:
+                out.write("\x1b[?2004l\x1b[?25h\x1b[?1049l")
+                out.flush()
+            finally:
+                term.restore()
     return 0

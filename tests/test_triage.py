@@ -7,8 +7,6 @@ Protocol facts these tests encode (MCP spec 2025-11-25, the SDK's LATEST_PROTOCO
 - Tool results may carry `structuredContent` matching the tool's `outputSchema`.
 """
 import json
-import os
-import stat
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -18,6 +16,7 @@ from mcp import types
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from gchat_mcp import chat, server, state, triage
+from tests.modes import has_mode
 from tests.transport import ChatServer, ME, reply
 
 SINCE = "2026-11-20T00:00:00Z"
@@ -274,7 +273,7 @@ def test_file_store_is_private_atomic_and_holds_no_message_text(srv):
     call("inbox_triage", {"since": SINCE})
     root = state.default_root()
     f = root / f"{state.user_key(ME)}.json"
-    assert stat.S_IMODE(os.stat(root).st_mode) == 0o700 and stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    assert has_mode(root, 0o700) and has_mode(f, 0o600)
     raw = f.read_text()
     assert "Can you join" not in raw and "ok\"" not in raw and ME not in raw.replace(state.user_key(ME), "")
     data = json.loads(raw)

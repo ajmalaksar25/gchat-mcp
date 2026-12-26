@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from . import decisions
+from . import decisions, files
 from .decisions import Decision
 
 LIFETIME = 15 * 60
@@ -220,7 +220,8 @@ def show(url: str) -> None:
         threading.Timer(20, path.unlink, kwargs={"missing_ok": True}).start()
         command, given = [*command, str(path)], ""
     with contextlib.suppress(OSError):
-        p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         p.stdin.write(given)
         p.stdin.close()
 
@@ -246,8 +247,7 @@ def main(argv: list[str]) -> int:
     decisions.root().mkdir(parents=True, exist_ok=True)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if decisions.fcntl:
-            decisions.fcntl.flock(fd, decisions.fcntl.LOCK_EX | decisions.fcntl.LOCK_NB)
+        files.lock(fd, wait=False)
     except BlockingIOError:
         print("This request is already open in a page.", file=sys.stderr)
         show(lock.read_text().strip())  # the tab may have been closed
@@ -261,6 +261,11 @@ def main(argv: list[str]) -> int:
         with contextlib.suppress(KeyboardInterrupt):
             page.wait()
     finally:
-        lock.unlink(missing_ok=True)
-        os.close(fd)
+        if files.WINDOWS:  # an open file cannot be deleted there, by us or while a second page has it open
+            os.close(fd)
+            with contextlib.suppress(PermissionError):
+                lock.unlink(missing_ok=True)
+        else:
+            lock.unlink(missing_ok=True)
+            os.close(fd)
     return 0

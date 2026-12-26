@@ -8,6 +8,7 @@ an agent on each line. Both keep their cursors in the per-user watch state share
 that is restarted resumes where the last one stopped. Read-only on Chat; never sends anything.
 """
 import argparse
+import contextlib
 import contextvars
 import json
 import signal
@@ -16,7 +17,7 @@ import time
 
 import anyio
 
-from . import auth, chat, decisions, follow, server
+from . import auth, chat, decisions, files, follow, server
 
 KINDS = ("reply_needed", "worth_a_look", "no_reply_needed", "unclassified")
 BACKOFF_MAX = 30  # seconds; longest wait after repeated API errors (blips are short; a late message costs more)
@@ -242,11 +243,13 @@ def main(argv: list[str]) -> int:
                     async for _ in sigs:
                         tg.cancel_scope.cancel()
                         return
-            tg.start_soon(stop)
+            if not files.WINDOWS:  # its event loop takes no signal handlers; Ctrl-C is the KeyboardInterrupt below
+                tg.start_soon(stop)
             code = await run(only, max(server.POLL_MIN, a.poll), a.since, a.min_age, chats=chats,
                              inbox=a.inbox or not (chats or a.agents), include_mine=a.include_mine, exclude=exclude,
                              agents=a.agents)
             tg.cancel_scope.cancel()
 
-    anyio.run(go)
+    with contextlib.suppress(KeyboardInterrupt):
+        anyio.run(go)
     return code

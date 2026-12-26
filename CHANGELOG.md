@@ -8,6 +8,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 its matchers (README, "Approval"); otherwise the new tools send without it asking.
 
 ### Fixed
+- Windows: every command crashed at the start for lack of time zone data (`No time zone found with key UTC`). The same
+  could happen in small Linux containers.
+- Approval hook: two write calls at the same moment could make it fail, and a failed hook does not ask.
 - The documented setup installs from this repository. It named a PyPI package that does not exist.
 
 ### Changed
@@ -17,6 +20,8 @@ its matchers (README, "Approval"); otherwise the new tools send without it askin
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- Windows support: file locks, `send_file` checks, `watch`, the terminal inbox and the local page work there, and times
+  show in the Windows time zone. If Windows has reserved the sign-in port, a Desktop app client uses another one.
 - `ask_decision`, `get_decision`, `list_decisions`, `cancel_decision`: one question to one person (you, or a colleague
   through Chat), answered in the client's prompt, `gchat-mcp inbox`, a local page or the Chat thread. First answer wins.
 - `request_secret`: a key typed by a person goes straight into a `.env` file, encrypted between colleagues; the agent

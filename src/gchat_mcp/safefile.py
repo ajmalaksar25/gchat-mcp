@@ -1,6 +1,7 @@
 """Open a local file for upload safely: no symlink swap between check and use, secrets locations refused.
 
-The file is opened once (O_NOFOLLOW, non-blocking so a FIFO cannot hang us); everything is then checked on the
+The file is opened once (O_NOFOLLOW, non-blocking so a FIFO cannot hang us; on Windows the opened file must be the one
+that was no link just before); everything is then checked on the
 opened descriptor (fstat for type and size, the real path of the descriptor for the denylist), and the same
 descriptor is what gets uploaded.
 """
@@ -11,16 +12,19 @@ import os
 import stat
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover (Windows)
-    fcntl = None
+from . import files
 
 DENY_DIRS = [".config", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".mozilla", ".local/share/keyrings",
              "Library/Keychains", "Library/Cookies", "Library/Safari", "Library/Application Support/Google/Chrome",
              "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware",
              "Library/Application Support/Microsoft Edge", "Library/Application Support/Arc",
              "Library/Application Support/Vivaldi"]
+if files.WINDOWS:  # the same kinds of places there: browsers, saved credentials, gcloud, gh, gnupg
+    DENY_DIRS += [f"AppData/Local/{d}" for d in (
+        "Google/Chrome", "BraveSoftware", "Microsoft/Edge", "Vivaldi", "Microsoft/Credentials", "Microsoft/Vault")]
+    DENY_DIRS += [f"AppData/Roaming/{d}" for d in (
+        "Mozilla", "Microsoft/Credentials", "Microsoft/Crypto", "Microsoft/Protect", "Microsoft/Vault", "gcloud",
+        "GitHub CLI", "gnupg")]
 DENY_NAMES = [".netrc", ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_*", "token*.json", "credentials*.json",
               "client_secret*.json"]
 
@@ -39,8 +43,12 @@ def denied(real: Path, home: Path) -> str:
 
 
 def fd_path(fd: int) -> Path:
-    """The real path of an open descriptor (macOS F_GETPATH, Linux /proc)."""
-    if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+    """The real path of an open descriptor (macOS F_GETPATH, Linux /proc, Windows GetFinalPathNameByHandle)."""
+    if files.WINDOWS:
+        from . import windows
+        return windows.fd_path(fd)
+    import fcntl
+    if hasattr(fcntl, "F_GETPATH"):
         return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0]))
     return Path(os.readlink(f"/proc/self/fd/{fd}"))
 
@@ -53,8 +61,15 @@ def fingerprint(st) -> str:
 def open_checked(path: str, cap: int, home: Path | None = None, expect_stat: str = "", expect_sha256: str = ""):
     """(binary file object, real path, size) for an upload; ValueError when refused. Caller closes the file."""
     p = os.path.expanduser(path)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):  # those this system has
+        flags |= getattr(os, name, 0)
     try:
+        named = os.lstat(p) if files.WINDOWS else None  # no O_NOFOLLOW there: compared with what was opened, below
+        if named and stat.S_ISLNK(named.st_mode):
+            raise OSError(errno.ELOOP, "symbolic link")
+        if named and stat.S_ISDIR(named.st_mode):  # Windows cannot open one
+            raise ValueError(f"Not a regular file: {path!r}")
         fd = os.open(p, flags)
     except OSError as e:
         if e.errno in (errno.ELOOP, errno.EMLINK):
@@ -68,7 +83,11 @@ def open_checked(path: str, cap: int, home: Path | None = None, expect_stat: str
         if st.st_nlink > 1:
             raise ValueError(f"Refusing {path!r}: it has {st.st_nlink} hard links, so its name proves nothing about "
                              "what is behind it. Copy it to a fresh file and send that.")
+        if named and not os.path.samestat(named, st):
+            raise ValueError(f"Refusing {path!r}: it was replaced while being opened. Ask again.")
         real = fd_path(fd)
+        if files.WINDOWS and ":" in real.name:  # a second stream inside a file: its name hides what the file is
+            raise ValueError(f"Refusing {path!r}: it names a stream inside a file, not a file.")
         why = denied(real, home or Path.home())
         if why:
             raise ValueError(f"Refusing to upload {real.name}: {why} (credentials or secrets location).")

@@ -42,7 +42,7 @@ def _approval_file(session: str) -> Path:
 
 def _load(session: str) -> dict:
     try:
-        d = json.loads(_approval_file(session).read_text())
+        d = json.loads(_approval_file(session).read_text(encoding="utf-8"))
         return {"approved": set(d.get("approved", [])), "pending": set(d.get("pending", []))}
     except (OSError, ValueError, TypeError, AttributeError):
         return {"approved": set(), "pending": set()}
@@ -58,10 +58,17 @@ def _save(session: str, d: dict) -> None:
         except OSError:
             pass
     path = _approval_file(session)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({k: sorted(v) for k, v in d.items()}))
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")  # two calls at once each have their own
+    tmp.write_text(json.dumps({k: sorted(v) for k, v in d.items()}), encoding="utf-8")
     os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    for left in range(100, -1, -1):
+        try:
+            tmp.replace(path)
+            break
+        except PermissionError:  # Windows: another call has it open for a moment
+            if not left:
+                raise
+            time.sleep(0.01)
 
 
 def approved(session: str, tool_name: str) -> bool:
@@ -140,7 +147,7 @@ def _asks_colleague(decision_id: str) -> bool:
     """Whether withdrawing this decision posts in Google Chat."""
     root = os.environ.get("GCHAT_MCP_DECISIONS_DIR") or Path.home() / ".config" / "gchat-mcp" / "decisions"
     try:
-        return bool(json.loads((Path(root).expanduser() / f"{Path(decision_id).name}.json").read_text())["space"])
+        return bool(json.loads((Path(root).expanduser() / f"{Path(decision_id).name}.json").read_text(encoding="utf-8"))["space"])
     except (OSError, ValueError, KeyError, TypeError):
         return True
 
@@ -183,7 +190,7 @@ def reason(tool: str, a: dict) -> str:
     return "Google Chat send" + (": footer added" if FOOTER_ON else "")
 
 
-event = json.load(sys.stdin)
+event = json.loads(sys.stdin.buffer.read())  # bytes: always UTF-8, which text input on Windows is not
 tool = str(event.get("tool_name", "")).rsplit("__", 1)[-1]
 session, tool_name = str(event.get("session_id", "")), str(event.get("tool_name", ""))
 call = str(event.get("tool_use_id") or "")  # so a refused call never counts as approved when a later one runs
