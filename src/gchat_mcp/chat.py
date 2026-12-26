@@ -17,7 +17,7 @@ CHAT = "https://chat.googleapis.com/v1"
 _sessions: dict[str, AuthorizedSession] = {}
 _identities: dict[str, dict] = {}
 _lock = threading.Lock()
-_people: dict[str, dict] = {}
+_people: dict[tuple[str, str], dict] = {}  # (grant, user id): what one user may see of a profile, another may not
 _labels: dict[str, str] = {}
 
 
@@ -217,7 +217,8 @@ def me_email() -> str:
 def person(user) -> dict:
     """{'name','email'} for a user via People API (cached); falls back to 'Unknown', never raises."""
     i = fmt.uid(user)
-    if i not in _people:
+    key = _session_for()[1], i
+    if key not in _people:
         info = {"name": "Unknown", "email": ""}
         if i:
             try:
@@ -228,18 +229,19 @@ def person(user) -> dict:
                         "email": email}
             except ApiError:
                 pass
-        _people[i] = info
-    return _people[i]
+        _people[key] = info
+    return _people[key]
 
 
 def person_strict(user) -> dict:
     """Like `person`, but ApiError when the profile cannot be read (never a silent 'Unknown')."""
     i = fmt.uid(user)
-    if i not in _people or _people[i]["name"] == "Unknown":
+    key = _session_for()[1], i
+    if key not in _people or _people[key]["name"] == "Unknown":
         p = get(f"https://people.googleapis.com/v1/people/{i}", "people.get", {"personFields": "names,emailAddresses"})
         email = next((e["value"] for e in p.get("emailAddresses", [])), "")
-        _people[i] = {"name": next((n["displayName"] for n in p.get("names", [])), email or "Unknown"), "email": email}
-    return _people[i]
+        _people[key] = {"name": next((n["displayName"] for n in p.get("names", [])), email or "Unknown"), "email": email}
+    return _people[key]
 
 
 def profile_fresh(user) -> dict:
@@ -262,15 +264,16 @@ def label(space: dict) -> str:
     if space.get("displayName"):
         return space["displayName"]
     n = space["name"]
-    if n not in _labels:
+    key = f"{me_id()}\0{n}"  # the label leaves out "me", so it differs per signed-in user (remote mode)
+    if key not in _labels:
         try:
             ms, _ = paginate(f"{n}/members", "memberships", "spaces.members.list", {"pageSize": 20}, 20)
             names = [who(m["member"]) for m in ms
                      if m.get("member", {}).get("type") != "BOT" and fmt.uid(m.get("member")) != me_id()]
-            _labels[n] = ", ".join(names) or "(no other members)"
+            _labels[key] = ", ".join(names) or "(no other members)"
         except ApiError as e:
             return f"{n} (members unreadable: HTTP {e.status})"
-    return _labels[n]
+    return _labels[key]
 
 
 def messages(space: str, since: str = "", thread: str = "", cap: int = 500) -> tuple[list[dict], bool]:

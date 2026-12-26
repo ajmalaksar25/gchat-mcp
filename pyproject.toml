@@ -1,7 +1,7 @@
 [project]
 name = "google-chat-mcp"
 version = "0.3.0"
-description = "Local stdio MCP server for Google Chat (user OAuth, GA REST API)"
+description = "MCP server for Google Chat (user OAuth, GA REST API): local stdio, or remote over Streamable HTTP"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -25,6 +25,8 @@ dependencies = ["mcp>=1.12,<2", "google-auth>=2.30", "google-auth-oauthlib>=1.2"
                 "tzlocal>=5; sys_platform == 'win32'"]  # the Windows zone as an IANA name
 
 [project.optional-dependencies]
+# `gchat-mcp serve-remote`: remote MCP over Streamable HTTP with OAuth (docs/remote.md)
+remote = ["mcp>=1.30,<2", "cryptography>=43", "uvicorn>=0.30"]
 analytics = ["posthog>=8.2,<9"]  # opt-in PostHog MCP analytics; see README "Usage analytics (opt-in)"
 
 [project.urls]
