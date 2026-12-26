@@ -221,22 +221,36 @@ def read_conversation(conversation_id: str, thread_id: str = "", since: str = ""
     return _finish([head, _thread_blocks(msgs[::-1], me)], notes)
 
 
-@tool
-def search_messages(keywords: list[str], since: str = "", conversation_id: str = "",
-                    sender_email: str = "", limit: int = 30) -> str:
-    """Find messages containing ALL keywords (case-insensitive) in text, forwarded text or attachment names.
+SEARCH_LEAVES_OUT = ("Google's message search leaves out private messages, Chat app messages, blocked users and muted "
+                     "conversations: use read_conversation for those.")
 
-    The Chat API has no full-text search, so this scans recent messages client-side: spaces active since `since`
-    (ISO-8601, default 7 days ago; naive = local time), at most 60 spaces x 500 messages each; the output says
-    when a bound was hit. conversation_id restricts to one space; sender_email to one sender.
-    Hits show conversation and thread id; each message line carries its short message id after the time. Newest first.
-    """
-    if not keywords:
-        raise ValueError("keywords must not be empty")
-    me = chat.me_id()
-    since_dt = _since(since, 7)
+
+def _search(keywords: list[str], since: str, before: str, conversation_id: str, sender_email: str,
+            limit: int) -> tuple[list[tuple[dict, dict]], bool, list[str]]:
+    """((space, message) hits, whether more exist, notes) from Google's search over my whole history."""
+    # the filter has no escape for a quote inside a phrase: drop it
+    words = " ".join(f'"{" ".join(k.replace(chr(34), " ").split())}"' for k in keywords)
+    flt = [words]
+    if since:
+        flt.append(f'createTime >= "{fmt.rfc3339(_since(since, 0))}"')
+    if before:
+        flt.append(f'createTime < "{fmt.rfc3339(_since(before, 0))}"')
+    if conversation_id:
+        flt.append(f'space.name = "{_sid(conversation_id)}"')
+    if sender_email:
+        flt.append(f'sender.name = "users/{sender_email}"')
+    msgs, more = chat.search(" AND ".join(flt), limit)
+    names = list(dict.fromkeys(m["name"].split("/messages/")[0] for m in msgs))
+    spaces = {n: s or {"name": n} for n, s, _ in _fan(lambda n: chat.get(n, "spaces.get"), names)}
+    return [(spaces[m["name"].split("/messages/")[0]], m) for m in msgs], more, [SEARCH_LEAVES_OUT]
+
+
+def _scan_search(keywords: list[str], since_dt: datetime, before: str, conversation_id: str,
+                 sender_email: str) -> tuple[list[tuple[dict, dict]], list[str]]:
+    """((space, message) hits newest first, notes) from reading the messages since `since_dt` and matching here."""
     sp, notes = _active(since_dt, conversation_id)
-    res = list(_fan(lambda s: chat.messages(s["name"], fmt.rfc3339(since_dt), "", MAX_PER_SPACE), sp))
+    end = fmt.rfc3339(_since(before, 0)) if before else ""
+    res = list(_fan(lambda s: chat.messages(s["name"], fmt.rfc3339(since_dt), "", MAX_PER_SPACE, end), sp))
     hits = []
     for s, r, e in res:
         if e:
@@ -248,11 +262,44 @@ def search_messages(keywords: list[str], since: str = "", conversation_id: str =
                  and (not sender_email or chat.person(m.get("sender", {}))["email"].lower() == sender_email.lower())]
     notes += _errors(res, "could not read")
     hits.sort(key=lambda h: h[1]["createTime"], reverse=True)
+    return hits, notes
+
+
+@tool
+def search_messages(keywords: list[str], since: str = "", conversation_id: str = "",
+                    sender_email: str = "", limit: int = 30, before: str = "") -> str:
+    """Find messages containing the keywords, newest first, with Google's message search over my whole history.
+
+    keywords: words or phrases; a message must match all of them. since / before: only messages from `since` on and
+    earlier than `before` (ISO-8601; naive = local time); blank = no bound. conversation_id restricts to one
+    conversation; sender_email to one sender. Google's search leaves out private messages, Chat app messages,
+    blocked users and muted conversations.
+    If Google refuses the search, the result starts with "Partial search": only recent messages were then scanned
+    (since `since`, default the last 7 days; at most 60 spaces x 500 messages each), matching keywords in text,
+    forwarded text and attachment names. Never report a partial search as "it was never said".
+    Hits show conversation and thread id; each message line carries its short message id after the time.
+    """
+    if not keywords:
+        raise ValueError("keywords must not be empty")
+    me = chat.me_id()
+    head = []
+    try:
+        hits, more, notes = _search(keywords, since, before, conversation_id, sender_email, limit)
+    except chat.ApiError as e:
+        if e.status not in (403, 404):  # anything else is a fault to report, not a search this account lacks
+            raise
+        since_dt = _since(since, 0) if since else (_since(before, 0) if before else datetime.now(timezone.utc)) - timedelta(days=7)
+        head = [f"Partial search: Google's message search was refused (HTTP {e.status}), so only messages from "
+                f"{fmt.fmt_time(fmt.rfc3339(since_dt))} on were scanned, not the whole history."]
+        hits, notes = _scan_search(keywords, since_dt, before, conversation_id, sender_email)
+        more = False
     if not hits:
-        return _finish(["No matching messages."], notes)
-    out = [f"{len(hits)} match(es), showing {min(limit, len(hits))}"]
-    _with_reactors([m for _, m in hits[:limit]])
-    for s, m in hits[:limit]:
+        return _finish(head + ["No matching messages."], notes)
+    shown = hits[:limit]
+    out = head + [f"{len(shown)} match(es) shown, newest first; more exist: raise limit or set before." if more else
+                  f"{len(hits)} match(es), showing {len(shown)}"]
+    _with_reactors([m for _, m in shown])
+    for s, m in shown:
         out.append(f"{chat.label(s)} | `{s['name']}` | thread `{m.get('thread', {}).get('name', '').split('/')[-1]}`\n"
                    + fmt.render_message(m, chat.who, me))
     return _finish(out, notes)

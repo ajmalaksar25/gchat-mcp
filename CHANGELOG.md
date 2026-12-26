@@ -21,6 +21,9 @@ the new tools send without it asking.
   attachment never see a half-written file.
 
 ### Changed
+- `search_messages` uses Google's message search, so it covers your whole history instead of the last 7 days, and
+  takes `before`. Google's search leaves out private messages, Chat app messages, blocked users and muted
+  conversations. If Google refuses it, the old scan of recent messages runs and the result says it is partial.
 - `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
   without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is

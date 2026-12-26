@@ -187,11 +187,13 @@ def download(resource: str, cap: int) -> bytes:
     return bytes(data)
 
 
-def paginate(path: str, key: str, call: str, params: dict, cap: int) -> tuple[list[dict], bool]:
-    """Collect up to `cap` items across pages; second value says more existed."""
+def paginate(path: str, key: str, call: str, params: dict, cap: int, as_body: bool = False) -> tuple[list[dict], bool]:
+    """Collect up to `cap` items across pages; second value says more existed. as_body: a POST whose `params`
+    are the request body."""
     out, token = [], None
     while len(out) < cap:
-        d = get(path, call, {**params, **({"pageToken": token} if token else {})})
+        args = {**params, **({"pageToken": token} if token else {})}
+        d = post(path, call, {}, args) if as_body else get(path, call, args)
         out += d.get(key, [])
         token = d.get("nextPageToken")
         if not token:
@@ -276,15 +278,25 @@ def label(space: dict) -> str:
     return _labels[key]
 
 
-def messages(space: str, since: str = "", thread: str = "", cap: int = 500) -> tuple[list[dict], bool]:
-    """Newest-first messages in a space, optionally after `since` (RFC 3339) and/or within a thread."""
+def messages(space: str, since: str = "", thread: str = "", cap: int = 500,
+             before: str = "") -> tuple[list[dict], bool]:
+    """Newest-first messages in a space, optionally after `since` / before `before` (RFC 3339) and/or within a thread."""
     flt = [f'create_time > "{since}"'] if since else []
+    if before:
+        flt.append(f'create_time < "{before}"')
     if thread:
         flt.append(f"thread.name = {thread}")
     params = {"pageSize": min(cap, 1000), "orderBy": "createTime desc"}
     if flt:
         params["filter"] = " AND ".join(flt)
     return paginate(f"{space}/messages", "messages", "spaces.messages.list", params, cap)
+
+
+def search(flt: str, cap: int) -> tuple[list[dict], bool]:
+    """Newest-first matches in all my conversations (spaces.messages.search); second value says more existed."""
+    found, more = paginate("spaces/-/messages:search", "results", "spaces.messages.search",
+                           {"filter": flt, "pageSize": min(cap, 100)}, cap, as_body=True)
+    return [r["message"] for r in found], more
 
 
 def spaces() -> tuple[list[dict], bool]:
