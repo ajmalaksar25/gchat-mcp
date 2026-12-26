@@ -29,6 +29,7 @@ the new tools send without it asking.
   Message lines gain `category` and `classified_by`.
 
 ### Added
+- Analytics events carry `deployment` (`local` for stdio and `serve`, `hosted` for remote mode).
 - `gchat-mcp serve` (opt-in): one local process serves every client session over streamable HTTP on 127.0.0.1,
   instead of one stdio process per session, on macOS, Linux and Windows. Bearer token in a mode-600 file
   (`~/.config/gchat-mcp/shared-token`, made on the first start),
