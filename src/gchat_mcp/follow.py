@@ -62,7 +62,8 @@ def resolve(refs: list[str]) -> list[str]:
         if any(s["name"] == f"spaces/{r}" for s in sp):
             out.append(f"spaces/{r}")
             continue
-        hits = server.name_matches(sp, r, [])
+        notes = []
+        hits = server.name_matches(sp, r, notes)
         exact = [s for s in hits if chat.label(s).lower() == r.lower()]
         hits = exact or hits
         if len(hits) == 1:
@@ -73,7 +74,7 @@ def resolve(refs: list[str]) -> list[str]:
                 f"  {s['name']} | {chat.label(s)} | {kinds.get(s.get('spaceType'), s.get('spaceType', '?'))}"
                 for s in hits[:20]))
         else:
-            raise NoMatch(f"No conversation matches {r!r} (find_conversations lists them).")
+            raise NoMatch(f"No conversation matches {r!r} (find_conversations lists them)." + "".join(f" {n}" for n in notes))
     return list(dict.fromkeys(out))
 
 

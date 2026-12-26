@@ -165,7 +165,7 @@ claude mcp add -s user gchat -- "$(which uv)" run --directory "$PWD" gchat-mcp
 |---|---|---|
 | `GCHAT_MCP_TZ` | `$TZ`, else the system zone, else UTC | IANA zone for shown times and for naive `since` / `HH:MM` inputs. An invalid name is an error. |
 | `GCHAT_MCP_STATE_DIR` | `~/.config/gchat-mcp/state` | Where the per-account watch state lives. |
-| `GCHAT_MCP_STATE=memory` | file store | Keep watch state in the process only. |
+| `GCHAT_MCP_STATE=memory` | file store | Keep watch state and conversation names in the process only. |
 | `SUBQ_API_KEY` | unset | Turns on SubQ Snap triage (see below). Also read from `~/.config/gchat-mcp/subq_key` (mode 0600). |
 | `GCHAT_TRIAGE_SNAP=off` | | Keeps Snap off even when a key is present. |
 | `GCHAT_MCP_FOOTER` | unset | Message footer for this server process; wins over the stored footer. Empty or `off` disables it. |
@@ -181,6 +181,7 @@ Files the server reads or writes (all under your home directory):
 | `~/.config/gchat-mcp/token.json` | your OAuth token, 0600 |
 | `~/.config/gchat-mcp/state/<hash>.json` | reported trigger ids and inbox settings; no message text |
 | `~/.config/gchat-mcp/subq_key` | optional SubQ key |
+| `~/.cache/gchat-mcp/names/<hash>.json` | which conversation id belongs to whom: the names in your DMs and group chats, 0600; no message text, and an email only for a person without a profile name. Delete it at any time |
 | `~/.cache/gchat-mcp/attachments/` | attachments fetched by `get_attachment`, stored as plain files |
 
 Inbox settings (quiet hours, time zone for quiet hours, muted and important conversations) are changed through
@@ -302,6 +303,14 @@ and reaches outside this computer), so a client can tell them apart before calli
 your watch cursor, so those tools are not marked read-only although they change nothing in Chat.
 
 Read: `find_conversations`, `read_conversation`, `search_messages`, `unread` (top-level messages by the space marker, thread replies by each thread's own marker), `needs_reply`, `inbox_triage` / `inbox_wait` (below), `get_attachment` (images inline, text files as text, all saved to `~/.cache/gchat-mcp/attachments`; Drive files go to the Google Drive connector), `list_reactions`, `list_members` (name, email, manager or member, human or app, joined), `notification_settings` (my Chat notification level and mute for one conversation). Every message line shows its short message id after the time; the full id is `{conversation}/messages/{short id}`.
+
+`read_conversation`, `search_messages` and `list_members` take a conversation as an id, a Google Chat link, a person's
+email, or a name ("Priya", "Launch team"), so no lookup is needed first. A name that fits several conversations fails
+and lists them. Tools that write in one still need its id.
+
+Google gives DMs and group chats no name, so finding one means reading who is in each. The server does that once and
+keeps the names and ids in a small file; the next session finds the conversation at once. A name is read again when
+the number of members changes, and when it is over a day old and a lookup depends on it.
 
 `search_messages(keywords, since, conversation_id, sender_email, limit, before)` covers your whole history. The last
 7 days are read and matched exactly, parts of words included. Older messages come from Google's
@@ -579,7 +588,7 @@ The cursor lives in the server, so a manual `inbox_triage` and the schedule neve
 4. Delivery: an event wakes that user's pending `inbox_wait` (no polling) and sends
    `notifications/resources/updated` for `gchat://inbox/needs-reply` to sessions that subscribed. Clients without
    either keep using the `only_new` cursor on a schedule.
-5. Per-user caches: `chat._labels` (DM / group-chat names, which leave out "me") and `_people` (names and
+5. Per-user caches: `names` (DM / group-chat names, which leave out "me"; never on the server's disk) and `_people` (names and
    emails, which not everyone may see) are keyed per user.
 6. Classification: sampling where the client offers it, the client fallback otherwise; an optional server-side
    model (per-tenant key) for push-only alerts, behind the same `parse_answer` validation.

@@ -27,7 +27,7 @@ from mcp.types import (CONNECTION_CLOSED, BlobResourceContents, CallToolResult, 
                        EmbeddedResource, ImageContent, ModelHint, ModelPreferences, SamplingCapability, SamplingMessage,
                        TextContent, ToolAnnotations)
 
-from . import agents, auth, chat, decisions, files, fmt, follow, mentions, readstate, safefile, snap, state, targets, triage
+from . import agents, auth, chat, decisions, files, fmt, follow, mentions, names, readstate, safefile, snap, state, targets, triage
 from . import footer as footer_mod
 from . import emoji as emoji_mod
 
@@ -163,15 +163,46 @@ def _errors(res, what: str) -> list[str]:
 
 def name_matches(sp: list[dict], query: str, notes: list[str]) -> list[dict]:
     """The spaces whose name (or, for DMs and group chats, whose other members' names) contains `query`,
-    case-insensitively; all of them for a blank query. Appends to `notes`."""
+    case-insensitively; all of them for a blank query. Appends to `notes`.
+
+    The names of DMs and group chats come from the saved table (`names`); only the missing ones are looked up. A saved
+    name older than a day is read again when it matches, or when nothing does."""
     q = query.lower()
     if not q:
         return sp
-    unnamed = [s for s in sp if not s.get("displayName")][:MAX_SPACES]
-    list(_fan(chat.label, unnamed))  # warm label cache
-    if len([s for s in sp if not s.get("displayName")]) > MAX_SPACES:
-        notes.append(f"Only the {MAX_SPACES} most recent unnamed DMs/group chats were name-checked.")
-    return [s for s in sp if (s.get("displayName") or s in unnamed) and q in chat.label(s).lower()]
+
+    def matching() -> list[dict]:
+        return [s for s in sp if q in (chat.known_label(s) or "").lower()]
+
+    with chat.call():
+        missing = [s for s in sp if not chat.known_label(s)]
+        list(_fan(chat.label, missing[:MAX_SPACES]))
+        hits = matching()
+        doubtful = [s for s in hits or sp if not s.get("displayName") and names.old(chat.me_id(), s["name"])]
+        if doubtful:
+            list(_fan(lambda s: chat.label(s, fresh=True), doubtful[:MAX_SPACES]))
+            hits = matching()
+        unreadable = sum(not chat.known_label(s) for s in missing[:MAX_SPACES])
+    if len(missing) > MAX_SPACES:
+        notes.append(f"{len(missing) - MAX_SPACES} DMs/group chats were not name-checked yet: ask again to check more.")
+    if unreadable:
+        notes.append(f"{unreadable} DMs/group chats could not be name-checked: their members could not be read.")
+    return hits
+
+
+def _target(ref: str) -> str:
+    """The conversation for an email (the DM with that person), a conversation id, a link or a name."""
+    ref = ref.strip()
+    if not ref:
+        raise ValueError("Say which conversation: an email, or a conversation id, link or name.")
+    if not EMAIL_RE.match(ref):
+        return follow.resolve([ref])[0]
+    try:
+        return chat.get("spaces:findDirectMessage", "spaces.findDirectMessage", {"name": f"users/{ref}"})["name"]
+    except chat.ApiError as e:
+        if e.status == 404:
+            raise ValueError(f"No DM with {ref} yet: open it with start_conversation first.") from e
+        raise
 
 
 @tool(hints("Find conversations", read=True))
@@ -180,7 +211,8 @@ def find_conversations(query: str = "", participant_email: str = "", limit: int 
 
     query: case-insensitive substring of the space name, or of the other members' names for DMs/group chats.
     participant_email: return only the 1:1 DM with this person (exact lookup).
-    Each line gives the conversation id (pass it to read_conversation), label, type and last activity.
+    Each line gives the conversation id, label, type and last activity. To read or search one conversation you need no
+    lookup first: read_conversation and search_messages take its name or the person's email themselves.
     """
     chat.me_id()
     if participant_email:
@@ -199,7 +231,7 @@ def find_conversations(query: str = "", participant_email: str = "", limit: int 
     sp = sp[:limit]
     list(_fan(chat.label, sp))
     if not sp:
-        return "No conversations found."
+        return _finish(["No conversations found."], notes)
     kinds = {"SPACE": "space", "GROUP_CHAT": "group chat", "DIRECT_MESSAGE": "DM"}
     lines = [f"- `{s['name']}` | {chat.label(s)} | {kinds.get(s.get('spaceType'), s.get('spaceType', '?'))}"
              f" | last active {fmt.fmt_time(s['lastActiveTime']) if s.get('lastActiveTime') else 'unknown'}"
@@ -211,7 +243,8 @@ def find_conversations(query: str = "", participant_email: str = "", limit: int 
 def read_conversation(conversation_id: str, thread_id: str = "", since: str = "", limit: int = 50) -> str:
     """Read messages of one conversation in chronological order, grouped by thread.
 
-    conversation_id: `spaces/XXXX` (or bare id) from find_conversations / search_messages.
+    conversation_id: an id (`spaces/XXXX`), a Google Chat link, a person's email (our DM), or the name of a person or
+    space; a name that fits several conversations fails and lists them.
     thread_id: only that thread (id or full `spaces/X/threads/Y`).
     since: only messages after this ISO-8601 time (naive = local time); blank = latest `limit` messages.
     Shows the latest `limit` matching messages. Quoted replies, forwarded messages (with their full text and
@@ -219,7 +252,7 @@ def read_conversation(conversation_id: str, thread_id: str = "", since: str = ""
     Each line shows the short message id after the time (for add_reaction: `{conversation}/messages/{id}`).
     """
     me = chat.me_id()
-    space = _sid(conversation_id)
+    space = _target(conversation_id)
     thread = ""
     if thread_id:
         thread = thread_id if thread_id.startswith("spaces/") else f"{space}/threads/{thread_id}"
@@ -301,7 +334,7 @@ def search_messages(keywords: list[str], since: str = "", conversation_id: str =
 
     keywords: words or phrases; a message must match all of them. since / before: only messages from `since` on and
     earlier than `before` (ISO-8601; naive = local time); blank = no bound. conversation_id restricts to one
-    conversation; sender_email to one sender.
+    conversation (id, link, email or name, as in read_conversation); sender_email to one sender.
     The last 7 days are read and matched exactly, parts of words included (at most 60 spaces x 500 messages each).
     Older messages come from Google's search: whole words, also inside attached files; it leaves out private
     messages, Chat app messages, blocked users and muted conversations.
@@ -312,6 +345,7 @@ def search_messages(keywords: list[str], since: str = "", conversation_id: str =
     if not keywords:
         raise ValueError("keywords must not be empty")
     me = chat.me_id()
+    conversation_id = _target(conversation_id) if conversation_id else ""
     head = []
     since_dt = _since(since, 0) if since else None
     end = _since(before, 0) if before else datetime.now(timezone.utc)
@@ -981,8 +1015,8 @@ MUTE = {"on": "MUTED", "off": "UNMUTED"}
 @tool(hints("List members", read=True))
 def list_members(conversation_id: str, limit: int = 100) -> str:
     """List the members of one conversation (read-only): name, email, role (manager or member), human or app,
-    and when they joined. conversation_id: `spaces/XXXX` or bare id. limit: at most 500."""
-    space = targets.space_id(conversation_id)
+    and when they joined. conversation_id: id, link, email or name, as in read_conversation. limit: at most 500."""
+    space = _target(conversation_id)
     cap = max(1, min(limit, MEMBER_CAP))
     ms, more = chat.paginate(f"{space}/members", "memberships", "spaces.members.list", {"pageSize": 100}, cap)
     me = chat.me_id()
@@ -1570,21 +1604,6 @@ class AgentInbox(BaseModel):
     notes: list[str] = []
 
 
-def _agent_target(to: str) -> str:
-    """The conversation for an email (the DM with that person), a conversation id, a link or a name."""
-    to = to.strip()
-    if not to:
-        raise ValueError("to: say who: an email, or a conversation id, link or name.")
-    if not EMAIL_RE.match(to):
-        return follow.resolve([to])[0]
-    try:
-        return chat.get("spaces:findDirectMessage", "spaces.findDirectMessage", {"name": f"users/{to}"})["name"]
-    except chat.ApiError as e:
-        if e.status == 404:
-            raise ValueError(f"No DM with {to} yet: open it with start_conversation first.") from e
-        raise
-
-
 @tool(hints("Message a colleague's agent"))
 def agent_send(ctx: Context, to: str, text: str, thread_id: str = "", asks: bool = False) -> str:
     """Send a message to another person's AI agent, AS ME, through Google Chat. Their agent reads it with
@@ -1602,7 +1621,7 @@ def agent_send(ctx: Context, to: str, text: str, thread_id: str = "", asks: bool
     """
     params = ctx.session.client_params
     body_text = agents.compose(params.clientInfo.name if params else "", text, asks)
-    space = _agent_target(to)
+    space = _target(to)
     query, body = _thread_args(space, thread_id)
     name = _create(space, {**body, "text": body_text}, query)
 
@@ -1832,7 +1851,7 @@ def _client_name(ctx: Context) -> str:
 def _send_decision(d: decisions.Decision, to: str) -> decisions.Decision:
     if d.kind == "secret" and not EMAIL_RE.match(to.strip()):
         raise ValueError("to: a secret can only be asked in a DM; pass that person's email.")
-    space = _agent_target(to)
+    space = _target(to)
     sp = chat.get(space, "spaces.get")
     if not decisions.is_dm(sp):
         raise ValueError("to: a decision is asked of one person, in a DM: pass their email. In a group anyone could "
