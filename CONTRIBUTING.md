@@ -8,7 +8,10 @@ uv sync
 uv run ruff check .
 uv run python -m pytest -q
 ```
-CI runs the same two commands on Ubuntu and macOS for every pull request.
+CI runs the same commands on Ubuntu, macOS and Windows for every pull request, and installs the package the way users do
+(`tests/smoke.py`). Every Monday it does both again with the newest versions of all dependencies.
+
+Code that differs per system goes in `files.py` (locks, replace, reads) or `windows.py`; the rest calls those.
 
 ## Rules for changes
 - **One concern per pull request**, with tests for the behaviour it changes, including the failure path.

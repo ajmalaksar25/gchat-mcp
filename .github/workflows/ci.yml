@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1"  # every Monday, with the newest dependencies: what a new install gets that week
 
 permissions:
   contents: read
@@ -13,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -21,6 +23,19 @@ jobs:
         with:
           python-version: "3.13"
           enable-cache: true
+      - if: github.event_name == 'schedule'
+        run: uv lock --upgrade
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run python -m pytest -q
+
+  install:  # as a user does: the newest allowed dependencies and no development packages
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uvx --python 3.13 --from . python tests/smoke.py gchat-mcp

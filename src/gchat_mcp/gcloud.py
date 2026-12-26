@@ -29,7 +29,8 @@ def run(args: list[str], timeout: int = 300) -> str:
     if not exe:
         raise Failed("gcloud is not installed.")
     try:
-        r = subprocess.run([exe, *args, "--quiet"], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([exe, *args, "--quiet"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Failed(f"`gcloud {' '.join(args[:3])}` did not finish in {timeout} s.") from None
     if r.returncode:

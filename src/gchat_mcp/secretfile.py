@@ -7,6 +7,8 @@ import secrets
 import subprocess
 from pathlib import Path
 
+from . import files
+
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 FILE_NAMES = (".env", ".env.*")  # the names send_file refuses to upload (safefile)
 SHARED = (".example", ".sample", ".template", ".dist", ".defaults")  # copies meant to be committed
@@ -138,14 +140,14 @@ def write(path: str, name: str, value: str) -> str:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(new)
         os.chmod(tmp, mode)
-        os.replace(tmp, p)
+        files.replace(tmp, p)
     except OSError as e:
         tmp.unlink(missing_ok=True)
         raise ValueError(f"Could not write {p}: {e.strerror}") from e
     odd = "" if not re.search(r"['\\]|\$\{", value) else (
         f"{name} has a quote, backslash or ${{...}}, which .env readers treat differently: check that your app loads it.")
     seen = "Every user of this computer can read the file: run chmod 600 on it." if mode & 0o004 and not (
-        is_wsl() and str(p).startswith("/mnt/")) else ""  # Windows drives in WSL always look like that
+        files.WINDOWS or is_wsl() and str(p).startswith("/mnt/")) else ""  # Windows files always look like that
     lines = len(re.findall(rf"^[ \t]*(?:export[ \t]+)?{name}[ \t]*=", old, re.M))
     inner = "" if lines <= len(places) else (
         f"The file also has a line `{name}=...` inside another variable's quoted value, which was left as it is: if that is "
@@ -155,7 +157,9 @@ def write(path: str, name: str, value: str) -> str:
 
 def _git_warning(p: Path) -> str:
     try:
-        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(p.parent), "check-ignore", "-q", p.name], capture_output=True, timeout=5)
+        # no stdin: on Windows a child that shares the server's own would wait for the client's next message
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(p.parent), "check-ignore", "-q", p.name],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return f"{p.name} is not ignored by git: add it to .gitignore before committing." if r.returncode == 1 else ""

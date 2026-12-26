@@ -21,12 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import fmt
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover (Windows)
-    fcntl = None
+from . import files, fmt
 
 VERSION = 1
 KEEP_DAYS = 30  # reported ids older than this are forgotten (triggers that old are outside any `since`)
@@ -210,11 +205,11 @@ class MemoryStore(Store):
 
 
 class FileStore(Store):
-    """One JSON file per user key, mode 0600 in a 0700 directory; atomic replace under an flock."""
+    """One JSON file per user key, mode 0600 in a 0700 directory; atomic replace under a file lock."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
-        self._tlock = threading.Lock()  # flock is per process+file; serialise threads too
+        self._tlock = threading.Lock()  # one lock file per user; threads queue here first
 
     def _path(self, key: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", key):
@@ -228,7 +223,7 @@ class FileStore(Store):
     def load(self, key):
         p = self._path(key)
         try:
-            return json.loads(p.read_text())
+            return json.loads(files.read_text(p))
         except FileNotFoundError:
             return empty()
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -244,7 +239,7 @@ class FileStore(Store):
             json.dump(state, f, indent=1, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, p)
+        files.replace(tmp, p)
 
     @contextlib.contextmanager
     def lock(self, key):
@@ -252,11 +247,10 @@ class FileStore(Store):
         with self._tlock:
             fd = os.open(self.root / f"{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                files.lock(fd)
                 yield
             finally:
-                os.close(fd)  # closing releases the flock
+                os.close(fd)  # closing releases the lock
 
 
 def default_root() -> Path:

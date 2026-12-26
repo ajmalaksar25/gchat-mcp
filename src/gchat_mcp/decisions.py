@@ -22,12 +22,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import agents, secretfile
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover (Windows)
-    fcntl = None
+from . import agents, files, secretfile
 
 OPEN, ANSWERED, DECLINED, EXPIRED, CANCELLED = "open", "answered", "declined", "expired", "cancelled"
 KEEP_SECONDS = 7 * 86400  # requests are forgotten this long after they expire
@@ -112,14 +107,14 @@ def _write(path: Path, data: dict | str, once: bool = False) -> bool:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
         if not once:
-            os.replace(tmp, path)
+            files.replace(tmp, path)
             return True
         os.link(tmp, path)
         return True
     except FileExistsError:
         return False
     finally:
-        tmp.unlink(missing_ok=True)
+        files.unlink(tmp)
 
 
 def new(question: str, options: list[str] | None = None, recommended: str = "", context: str = "", asked_by: str = "",
@@ -165,11 +160,11 @@ def get(id_: str) -> Decision:
     if not ID_RE.match(id_):
         raise ValueError(f"Not a decision id: {id_!r}")
     try:
-        d = Decision(**json.loads((root() / f"{id_}.json").read_text(encoding="utf-8")))
+        d = Decision(**json.loads(files.read_text(root() / f"{id_}.json")))
     except FileNotFoundError:
         raise ValueError(f"No decision {id_} here (forgotten after a week, or asked on another machine).") from None
     try:
-        for k, v in json.loads((root() / f"{id_}.end.json").read_text(encoding="utf-8")).items():
+        for k, v in json.loads(files.read_text(root() / f"{id_}.end.json")).items():
             setattr(d, k, v)
     except FileNotFoundError:
         if time.time() >= d.expires:
@@ -232,15 +227,15 @@ def prune() -> None:
 
 def _forget(d: Decision) -> None:
     for ext in (".json", ".end.json", ".key", ".told", ".lock"):
-        (root() / f"{d.id}{ext}").unlink(missing_ok=True)
+        with contextlib.suppress(PermissionError):  # Windows: open in another process; the next prune gets it
+            (root() / f"{d.id}{ext}").unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
 def _lock(name: str):
     fd = os.open(root() / name, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if fcntl:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        files.lock(fd)
         yield
     finally:
         os.close(fd)
@@ -441,7 +436,7 @@ def _read_back(d: Decision) -> None:
 
 def _note(d: Decision, **known) -> None:
     p = root() / f"{d.id}.json"
-    _write(p, {**json.loads(p.read_text(encoding="utf-8")), **known})
+    _write(p, {**json.loads(files.read_text(p)), **known})
 
 
 def _find(d: Decision) -> bool:
@@ -648,8 +643,7 @@ def inbox_open():
     root().mkdir(parents=True, exist_ok=True)
     fd = os.open(root() / "inbox.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if fcntl:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+        files.lock(fd, shared=True)
         yield
     finally:
         os.close(fd)
@@ -661,7 +655,7 @@ def inbox_is_open() -> bool:
     except OSError:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        files.lock(fd, wait=False)
         return False
     except BlockingIOError:
         return True
@@ -681,8 +675,13 @@ def browser_command() -> list[str]:
         return []
     if sys.platform == "darwin":
         return ["osascript", "-"]
-    if secretfile.is_wsl() and os.path.exists(POWERSHELL):
-        return [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Process ([Console]::In.ReadLine())"]
+    if files.WINDOWS:
+        from .windows import powershell
+        shell = powershell()
+    else:
+        shell = POWERSHELL if secretfile.is_wsl() else ""
+    if shell and os.path.exists(shell):
+        return [shell, "-NoProfile", "-NonInteractive", "-Command", "Start-Process ([Console]::In.ReadLine())"]
     if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
         return ["xdg-open"]
     return []
@@ -694,5 +693,6 @@ def open_page(d: Decision) -> bool:
         return False
     # -P: without it Python would import from the current folder first, which is often someone's project
     subprocess.Popen([sys.executable, "-P", "-m", "gchat_mcp.cli", "page", d.id], start_new_session=True,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True

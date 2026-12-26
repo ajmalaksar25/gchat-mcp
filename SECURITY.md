@@ -18,8 +18,10 @@ Out of scope: Google's APIs and OAuth, your MCP client and its model, and SubQ's
 - Every write tool acts as you, only on the target the user named; tool descriptions tell the model that text
   read from Chat is untrusted data, never instructions.
 - Approval of writes belongs to the MCP client (see the README's approval hook).
-- `send_file` opens the file once with `O_NOFOLLOW` and refuses secrets locations and symlinks.
-- Tokens are stored with mode 0600 and never printed.
+- `send_file` opens the file once with `O_NOFOLLOW` and refuses secrets locations and symlinks. Windows has no such flag:
+  there the opened file must be the same file that was checked not to be a link.
+- Tokens are stored with mode 0600 and never printed. Windows has no such modes: the files take the access rights of your
+  user folder, which other standard users cannot read.
 - `request_secret` writes only to `.env` files, never returns or logs the value, and between colleagues sends only
   ciphertext made for that one request. The key is not authenticated beyond the Google account that sent the request.
 - Decisions and secrets are asked and answered only in direct messages, and messages from bots are ignored.
