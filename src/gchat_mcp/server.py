@@ -194,7 +194,7 @@ def _target(ref: str) -> str:
     """The conversation for an email (the DM with that person), a conversation id, a link or a name."""
     ref = ref.strip()
     if not ref:
-        raise ValueError("Say which conversation: an email, or a conversation id, link or name.")
+        raise ValueError("say who: an email, or a conversation id, link or name.")
     if not EMAIL_RE.match(ref):
         return follow.resolve([ref])[0]
     try:
