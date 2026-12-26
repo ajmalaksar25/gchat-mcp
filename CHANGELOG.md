@@ -21,6 +21,8 @@ the new tools send without it asking.
   attachment never see a half-written file.
 
 ### Changed
+- Tools that answer in plain text no longer publish an output schema, so the tool list is smaller. The text they
+  return is unchanged.
 - `search_messages` uses Google's message search, so it covers your whole history instead of the last 7 days, and
   takes `before`. Google's search leaves out private messages, Chat app messages, blocked users and muted
   conversations. If Google refuses it, the old scan of recent messages runs and the result says it is partial.

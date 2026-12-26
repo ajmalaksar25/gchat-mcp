@@ -411,7 +411,7 @@ def test_bad_stored_values_never_break_a_watch(srv):
         {"reported": {"spaces/DM1/messages/a2": "yesterday"}, "settings": {"quiet_hours": "whenever"}}))
     res = call("inbox_triage", {"since": SINCE, "only_new": True})
     assert len(res["items"]) == 2 and res["held_for_quiet_hours"] == 0
-    assert "Quiet hours: off" in call("inbox_settings")["result"]
+    assert "Quiet hours: off" in call("inbox_settings")  # a text tool: no structured result
 
 
 def test_resource_lists_candidates_without_recording(srv, monkeypatch):

@@ -71,7 +71,7 @@ def tool(annotations: ToolAnnotations):
             if not (SHARED or REMOTE):
                 return run(*a, **k)
             return await anyio.to_thread.run_sync(contextvars.copy_context().run, functools.partial(run, *a, **k))
-        mcp.tool(annotations=annotations)(dispatch)
+        mcp.tool(annotations=annotations, structured_output=False)(dispatch)  # text, not a schema of one string
         return run
     return register
 
