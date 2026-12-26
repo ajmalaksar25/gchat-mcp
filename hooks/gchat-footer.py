@@ -16,6 +16,8 @@ The footer: server-side footers (`inbox_settings` or `GCHAT_MCP_FOOTER`) are the
 `GCHAT_MCP_HOOK_FOOTER` only when a user opts into client-side labelling with that variable, and never to a call
 that passes `footer: false` (the user asked to send that one without it).
 """
+from __future__ import annotations  # an app started from the Dock finds macOS's own python3, which is 3.9
+
 import hashlib
 import json
 import os

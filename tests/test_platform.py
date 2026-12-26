@@ -112,6 +112,24 @@ def test_the_hook_keeps_every_character(tmp_path):
     assert out["updatedInput"]["messageText"] == "héllo 🤖 質\n\n_x_" and out["permissionDecision"] == "ask"
 
 
+def test_the_hook_asks_when_an_app_runs_claude_code(tmp_path):
+    """No shell PATH, no terminal, cwd /: `python3` is then the system's own, on macOS 3.9. A hook that fails does not ask."""
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    bare = {k: v for k, v in os.environ.items() if k == "SYSTEMROOT"} | {
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": "/usr/bin:/bin"}
+
+    def decision(event, **more):
+        r = subprocess.run([python, str(ROOT / "hooks" / "gchat-footer.py")], capture_output=True, check=True, env=bare,
+                           cwd=os.path.abspath(os.sep), input=json.dumps({
+                               "hook_event_name": event, "tool_name": "mcp__gchat__send_message", "session_id": "s",
+                               "permission_mode": "bypassPermissions", "tool_input": {"messageText": "x"}, **more}).encode())
+        return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout else None
+    assert decision("PreToolUse", tool_use_id="1") == "ask"
+    assert decision("PostToolUse", tool_use_id="1") is None
+    assert decision("PreToolUse", tool_use_id="2") == "allow"
+    assert decision("PreToolUse", tool_use_id="3", tool_name="mcp__gchat__delete_message") == "ask"
+
+
 def test_hooks_running_at_once_all_ask(tmp_path):
     event = {"hook_event_name": "PreToolUse", "session_id": "s", "permission_mode": "bypassPermissions", "tool_input": {}}
     env = {**ENV, "XDG_CACHE_HOME": str(tmp_path)}
