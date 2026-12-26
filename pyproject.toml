@@ -44,6 +44,7 @@ dev = [
     "ruff>=0.15",
     "posthog>=8.2,<9",  # so CI runs the analytics tests (the extra is opt-in for users)
     "pywinpty>=2.0.14; sys_platform == 'win32'",  # a real console for the inbox test
+    "pytest-xdist>=3.6",
 ]
 
 [build-system]

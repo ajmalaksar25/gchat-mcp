@@ -568,4 +568,4 @@ Sources: developers.google.com/workspace/events/guides (endpoints, lifetimes), .
 event types), .../guides/auth (scopes).
 
 ## Development
-`uv sync --extra remote`, then `uv run ruff check .` and `uv run python -m pytest -q`. Tests never call Google or SubQ.
+`uv sync --extra remote`, then `uv run ruff check .` and `uv run python -m pytest -q -n auto`. Tests never call Google or SubQ.
