@@ -40,24 +40,58 @@ def scans(srv):
 def test_the_whole_history_is_searched_by_google(srv):
     srv.found = [msg(1, "the launch plan", days_ago=400)]
     out = server.search_messages(["launch"])
-    assert searches(srv) == [{"filter": '"launch"', "pageSize": 30}] and not scans(srv)
+    assert searches(srv) == [{"filter": '"launch"', "pageSize": 100}]
     assert "1 match(es), showing 1" in out and f"Team | `{SP}` | thread `t1`" in out and "the launch plan" in out
     assert "muted" in out and "Partial" not in out  # what Google's search leaves out is said
 
 
-def test_every_filter_goes_to_google(srv):
-    server.search_messages(["launch plan", 'say "go"'], since="2026-01-02T00:00:00+00:00", conversation_id="AAA",
+def test_the_last_days_are_also_read_and_matched_exactly(srv):
+    """Google finds whole words only and skips muted conversations and app messages."""
+    both = msg(1, "the launch plan", days_ago=1)
+    srv.messages = {m["name"]: m for m in [both, msg(2, "relaunched it", days_ago=2)]}
+    srv.found = [both, msg(3, "old launch", days_ago=90)]
+    out = server.search_messages(["launch"])
+    assert "3 match(es), showing 3" in out
+    assert out.index("the launch plan") < out.index("relaunched it") < out.index("old launch")
+
+
+def test_the_filters_google_gets_right_go_to_google(srv):
+    server.search_messages(["launch plan", 'say "go"'], conversation_id="AAA",
                            sender_email="priya@x.com", before="2026-02-03T00:00:00+00:00")
     assert searches(srv)[0]["filter"] == (
-        '"launch plan" "say go" AND createTime >= "2026-01-02T00:00:00Z" AND createTime < "2026-02-03T00:00:00Z"'
+        '"launch plan" "say go" AND create_time < "2026-02-03T00:00:00Z"'
         f' AND space.name = "{SP}" AND sender.name = "users/priya@x.com"')
+    assert not scans(srv)  # nothing of the last days was asked for
+
+
+def test_since_is_applied_here_and_ends_the_paging(srv):
+    srv.found = [msg(n, f"launch {n}", days_ago=20 * n) for n in range(1, 8)]
+    since = (datetime.now(timezone.utc) - timedelta(days=50)).isoformat()
+    out = server.search_messages(["launch"], since=since)
+    assert "create_time" not in searches(srv)[0]["filter"] and len(searches(srv)) == 2
+    assert "2 match(es), showing 2" in out and "launch 2" in out and "launch 3" not in out
+
+
+def test_other_senders_google_lets_through_are_dropped(srv, monkeypatch):
+    monkeypatch.setattr(chat, "person", lambda u: {"email": "priya@x.com" if u["name"] == "users/222" else "sam@x.com"})
+    srv.found = [msg(1, "launch hers"), {**msg(2, "launch his"), "sender": {"name": "users/333", "type": "HUMAN"}}]
+    out = server.search_messages(["launch"], sender_email="Priya@x.com")
+    assert "launch hers" in out and "launch his" not in out
 
 
 def test_pages_are_followed_up_to_the_limit(srv):
-    srv.found = [msg(n, f"launch {n}") for n in range(5)]
+    srv.found = [msg(n, f"launch {n}", days_ago=10 + n) for n in range(5)]
     out = server.search_messages(["launch"], limit=3)
     assert len(searches(srv)) == 2 and searches(srv)[1]["pageToken"] == "2"
     assert "3 match(es) shown, newest first; more exist" in out and "launch 2" in out and "launch 3" not in out
+
+
+def test_a_search_that_stops_early_says_where(srv, monkeypatch):
+    monkeypatch.setattr(server, "SEARCH_PAGES", 2)
+    monkeypatch.setattr(chat, "person", lambda u: {"email": "sam@x.com"})
+    srv.found = [msg(n, f"launch {n}", days_ago=10 + n) for n in range(9)]
+    out = server.search_messages(["launch"], sender_email="priya@x.com")
+    assert out.startswith("No matching messages.") and "Stopped after 2 pages" in out
 
 
 def test_nothing_found_still_says_what_is_left_out(srv):

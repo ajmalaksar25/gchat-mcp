@@ -23,9 +23,9 @@ the new tools send without it asking.
 ### Changed
 - Tools that answer in plain text no longer publish an output schema, so the tool list is smaller. The text they
   return is unchanged.
-- `search_messages` uses Google's message search, so it covers your whole history instead of the last 7 days, and
-  takes `before`. Google's search leaves out private messages, Chat app messages, blocked users and muted
-  conversations. If Google refuses it, the old scan of recent messages runs and the result says it is partial.
+- `search_messages` covers your whole history instead of the last 7 days, and takes `before`. The last 7 days are still
+  read and matched exactly; older messages come from Google's message search, which leaves out private messages, Chat
+  app messages, blocked users and muted conversations. If Google refuses it, the result says it is partial.
 - `setup` prints the full path of the command for Claude Code and Codex too, so it also works in apps that run them
   without your shell's `PATH`, and has a choice for such apps (`--for agent-app`).
 - Followed conversations (`watch --chat`, `messages_wait`) go through the inbox classifier: each new message is

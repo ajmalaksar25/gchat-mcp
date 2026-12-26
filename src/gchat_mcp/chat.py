@@ -187,13 +187,11 @@ def download(resource: str, cap: int) -> bytes:
     return bytes(data)
 
 
-def paginate(path: str, key: str, call: str, params: dict, cap: int, as_body: bool = False) -> tuple[list[dict], bool]:
-    """Collect up to `cap` items across pages; second value says more existed. as_body: a POST whose `params`
-    are the request body."""
+def paginate(path: str, key: str, call: str, params: dict, cap: int) -> tuple[list[dict], bool]:
+    """Collect up to `cap` items across pages; second value says more existed."""
     out, token = [], None
     while len(out) < cap:
-        args = {**params, **({"pageToken": token} if token else {})}
-        d = post(path, call, {}, args) if as_body else get(path, call, args)
+        d = get(path, call, {**params, **({"pageToken": token} if token else {})})
         out += d.get(key, [])
         token = d.get("nextPageToken")
         if not token:
@@ -292,11 +290,11 @@ def messages(space: str, since: str = "", thread: str = "", cap: int = 500,
     return paginate(f"{space}/messages", "messages", "spaces.messages.list", params, cap)
 
 
-def search(flt: str, cap: int) -> tuple[list[dict], bool]:
-    """Newest-first matches in all my conversations (spaces.messages.search); second value says more existed."""
-    found, more = paginate("spaces/-/messages:search", "results", "spaces.messages.search",
-                           {"filter": flt, "pageSize": min(cap, 100)}, cap, as_body=True)
-    return [r["message"] for r in found], more
+def search(flt: str, token: str = "") -> tuple[list[dict], str]:
+    """One page of matches in all my conversations, newest first (spaces.messages.search), and the next page's token."""
+    d = post("spaces/-/messages:search", "spaces.messages.search", {},
+             {"filter": flt, "pageSize": 100, **({"pageToken": token} if token else {})})
+    return [r["message"] for r in d.get("results", [])], d.get("nextPageToken", "")
 
 
 def spaces() -> tuple[list[dict], bool]:

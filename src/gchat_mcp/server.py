@@ -232,33 +232,52 @@ def read_conversation(conversation_id: str, thread_id: str = "", since: str = ""
     return _finish([head, _thread_blocks(msgs[::-1], me)], notes)
 
 
-SEARCH_LEAVES_OUT = ("Google's message search leaves out private messages, Chat app messages, blocked users and muted "
-                     "conversations: use read_conversation for those.")
+SCAN_DAYS, SEARCH_PAGES = 7, 10
+SEARCH_LEAVES_OUT = (f"Beyond the last {SCAN_DAYS} days this is Google's message search: it matches whole words, and leaves "
+                     "out private messages, Chat app messages, blocked users and muted conversations. Use "
+                     "read_conversation for those.")
 
 
-def _search(keywords: list[str], since: str, before: str, conversation_id: str, sender_email: str,
+def _search(keywords: list[str], since_dt: datetime | None, before: str, conversation_id: str, sender_email: str,
             limit: int) -> tuple[list[tuple[dict, dict]], bool, list[str]]:
-    """((space, message) hits, whether more exist, notes) from Google's search over my whole history."""
+    """((space, message) hits, whether more exist, notes) from Google's search over my whole history.
+
+    Seen live (Dec 2026), against its reference: the time field is create_time, not createTime; with a lower time
+    bound it stops at 100 results, most without the keyword; beside a keyword it lets other senders through. So
+    `since` and the sender are checked here."""
     # the filter has no escape for a quote inside a phrase: drop it
-    words = " ".join(f'"{" ".join(k.replace(chr(34), " ").split())}"' for k in keywords)
-    flt = [words]
-    if since:
-        flt.append(f'createTime >= "{fmt.rfc3339(_since(since, 0))}"')
+    flt = [" ".join(f'"{" ".join(k.replace(chr(34), " ").split())}"' for k in keywords)]
     if before:
-        flt.append(f'createTime < "{fmt.rfc3339(_since(before, 0))}"')
+        flt.append(f'create_time < "{fmt.rfc3339(_since(before, 0))}"')
     if conversation_id:
         flt.append(f'space.name = "{_sid(conversation_id)}"')
     if sender_email:
         flt.append(f'sender.name = "users/{sender_email}"')
-    msgs, more = chat.search(" AND ".join(flt), limit)
+    msgs, token, notes = [], "", [SEARCH_LEAVES_OUT]
+    for _ in range(SEARCH_PAGES):
+        page, token = chat.search(" AND ".join(flt), token)
+        recent = [m for m in page if not since_dt or fmt.parse_ts(m["createTime"]) >= since_dt]
+        msgs += [m for m in recent if not sender_email or _sent_by(m, sender_email)]
+        if len(recent) < len(page):
+            token = ""  # newest first: the rest is older than `since`
+        if not token or len(msgs) >= limit:
+            break
+    else:
+        notes.append(f"Stopped after {SEARCH_PAGES} pages of Google's results, at {fmt.fmt_time(page[-1]['createTime'])}: "
+                     "set before to that time to go on." if page else "Stopped early: more results may exist.")
+    more, msgs = bool(token) or len(msgs) > limit, msgs[:limit]
     names = list(dict.fromkeys(m["name"].split("/messages/")[0] for m in msgs))
     spaces = {n: s or {"name": n} for n, s, _ in _fan(lambda n: chat.get(n, "spaces.get"), names)}
-    return [(spaces[m["name"].split("/messages/")[0]], m) for m in msgs], more, [SEARCH_LEAVES_OUT]
+    return [(spaces[m["name"].split("/messages/")[0]], m) for m in msgs], more, notes
+
+
+def _sent_by(m: dict, email: str) -> bool:
+    return chat.person(m.get("sender", {}))["email"].lower() == email.lower()
 
 
 def _scan_search(keywords: list[str], since_dt: datetime, before: str, conversation_id: str,
                  sender_email: str) -> tuple[list[tuple[dict, dict]], list[str]]:
-    """((space, message) hits newest first, notes) from reading the messages since `since_dt` and matching here."""
+    """((space, message) hits, notes) from reading the messages since `since_dt` and matching here."""
     sp, notes = _active(since_dt, conversation_id)
     end = fmt.rfc3339(_since(before, 0)) if before else ""
     res = list(_fan(lambda s: chat.messages(s["name"], fmt.rfc3339(since_dt), "", MAX_PER_SPACE, end), sp))
@@ -270,40 +289,47 @@ def _scan_search(keywords: list[str], since_dt: datetime, before: str, conversat
         if more:
             notes.append(f"{chat.label(s)}: only the newest {MAX_PER_SPACE} messages since {fmt.rfc3339(since_dt)} were scanned.")
         hits += [(s, m) for m in msgs if fmt.matches(m, keywords)
-                 and (not sender_email or chat.person(m.get("sender", {}))["email"].lower() == sender_email.lower())]
+                 and (not sender_email or _sent_by(m, sender_email))]
     notes += _errors(res, "could not read")
-    hits.sort(key=lambda h: h[1]["createTime"], reverse=True)
     return hits, notes
 
 
 @tool(hints("Search messages", read=True))
 def search_messages(keywords: list[str], since: str = "", conversation_id: str = "",
                     sender_email: str = "", limit: int = 30, before: str = "") -> str:
-    """Find messages containing the keywords, newest first, with Google's message search over my whole history.
+    """Find messages containing the keywords, newest first, in my whole history.
 
     keywords: words or phrases; a message must match all of them. since / before: only messages from `since` on and
     earlier than `before` (ISO-8601; naive = local time); blank = no bound. conversation_id restricts to one
-    conversation; sender_email to one sender. Google's search leaves out private messages, Chat app messages,
-    blocked users and muted conversations.
-    If Google refuses the search, the result starts with "Partial search": only recent messages were then scanned
-    (since `since`, default the last 7 days; at most 60 spaces x 500 messages each), matching keywords in text,
-    forwarded text and attachment names. Never report a partial search as "it was never said".
+    conversation; sender_email to one sender.
+    The last 7 days are read and matched exactly, parts of words included (at most 60 spaces x 500 messages each).
+    Older messages come from Google's search: whole words, also inside attached files; it leaves out private
+    messages, Chat app messages, blocked users and muted conversations.
+    If Google refuses the search, the result starts with "Partial search": only messages since `since` (default the
+    last 7 days) were read. Never report a partial search as "it was never said".
     Hits show conversation and thread id; each message line carries its short message id after the time.
     """
     if not keywords:
         raise ValueError("keywords must not be empty")
     me = chat.me_id()
     head = []
+    since_dt = _since(since, 0) if since else None
+    end = _since(before, 0) if before else datetime.now(timezone.utc)
     try:
-        hits, more, notes = _search(keywords, since, before, conversation_id, sender_email, limit)
+        found, more, notes = _search(keywords, since_dt, before, conversation_id, sender_email, limit)
+        scan_from = datetime.now(timezone.utc) - timedelta(days=SCAN_DAYS)
+        scan_from = max(scan_from, since_dt) if since_dt else scan_from
     except chat.ApiError as e:
         if e.status not in (403, 404):  # anything else is a fault to report, not a search this account lacks
             raise
-        since_dt = _since(since, 0) if since else (_since(before, 0) if before else datetime.now(timezone.utc)) - timedelta(days=7)
+        scan_from = since_dt or end - timedelta(days=SCAN_DAYS)
         head = [f"Partial search: Google's message search was refused (HTTP {e.status}), so only messages from "
-                f"{fmt.fmt_time(fmt.rfc3339(since_dt))} on were scanned, not the whole history."]
-        hits, notes = _scan_search(keywords, since_dt, before, conversation_id, sender_email)
-        more = False
+                f"{fmt.fmt_time(fmt.rfc3339(scan_from))} on were scanned, not the whole history."]
+        found, more, notes = [], False, []
+    if scan_from < end:
+        scanned, scan_notes = _scan_search(keywords, scan_from, before, conversation_id, sender_email)
+        found, notes = found + scanned, scan_notes + notes
+    hits = sorted({m["name"]: (s, m) for s, m in found}.values(), key=lambda h: h[1]["createTime"], reverse=True)
     if not hits:
         return _finish(head + ["No matching messages."], notes)
     shown = hits[:limit]
